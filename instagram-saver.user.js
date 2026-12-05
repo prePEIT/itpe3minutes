@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         인스타·쓰레드·페이스북·네이버·웹페이지 사진·동영상 모으기
 // @namespace    igc.personal
-// @version      3.7.0
+// @version      3.8.0
 // @description  인스타그램·쓰레드·페이스북 게시물, 네이버 블로그/카페/뉴스의 사진과 동영상을 한 번에 ZIP·PDF·JPG·PNG·mp4로 저장
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
@@ -13,6 +13,7 @@
 // @match        https://*.facebook.com/*
 // @match        https://facebook.com/*
 // @match        *://*/*
+// @require      https://cdn.jsdelivr.net/npm/mux.js@7.1.0/dist/mux.min.js
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @grant        GM_registerMenuCommand
@@ -111,12 +112,12 @@ async function igcRun() {
     hide.onclick = () => { try { localStorage.setItem("__igcHide", "1"); } catch (e) {} const b = document.getElementById("__igcBtn"); if (b) b.remove(); panel.remove(); };
     foot.append(hide);
   }
-  foot.append(report, h("span", "margin-left:auto", "v3.7.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
+  foot.append(report, h("span", "margin-left:auto", "v3.8.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
   panel.append(head, status, grid, tip, vidBtn, modeRow, fmtRow, btns, note, foot);
   document.body.append(panel);
   const say = (t, bad) => { status.textContent = t; status.style.color = bad ? "#c62828" : "#444"; };
   report.onclick = async () => {
-    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.7.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
+    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.8.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
     let ok = false;
     try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
       const ta = document.createElement("textarea"); ta.value = text; ta.style.cssText = "position:fixed;top:0;left:0;opacity:0"; document.body.append(ta); ta.select();
@@ -254,7 +255,78 @@ async function igcRun() {
     const hgt = (v) => (v.encodingOption && v.encodingOption.height) || parseInt(v.id || (v.encodingOption && v.encodingOption.id) || "0", 10) || 0;
     const list = (j.videos && j.videos.list) || [];
     const best = list.filter((v) => v && v.source).sort((a, b) => hgt(b) - hgt(a))[0];
-    return { video: best && best.source, cover: j.meta && j.meta.cover && j.meta.cover.source };
+    const cover = j.meta && j.meta.cover && j.meta.cover.source;
+    if (best) return { video: best.source, cover };
+    const st = ((j.streams || []).find((x) => /hls/i.test(x.type || "") && x.source)) || null;
+    if (st) {
+      const u = new URL(st.source);
+      for (const k of st.keys || []) if (k && k.name && k.value != null && (!k.type || /param/i.test(k.type))) u.searchParams.set(k.name, k.value);
+      return { video: "hls:" + u.href, cover };
+    }
+    return { video: null, cover };
+  }
+  // ---------- HLS (.m3u8) streams: download every piece and join them into one file ----------
+  // fMP4 pieces join into an mp4 directly; MPEG-TS pieces are converted to mp4 with mux.js (Tampermonkey loads it), otherwise saved as .ts
+  async function textOf(url) {
+    try { const r = await pfetch(url, { credentials: "omit" }); if (!r.ok) throw new Error("http " + r.status); return await r.text(); }
+    catch (e) { if (!gmx) throw e; return gmText(url); }
+  }
+  async function bytesOf(url) {
+    let b; try { const r = await pfetch(url, { credentials: "omit" }); if (!r.ok) throw new Error("http " + r.status); b = await r.blob(); }
+    catch (e) { if (!gmx) throw e; b = await gmBlob(url); }
+    return new Uint8Array(await b.arrayBuffer());
+  }
+  const hlsCache = new Map();
+  async function hlsBlob(url) {
+    if (hlsCache.has(url)) return hlsCache.get(url);
+    let txt = await textOf(url), base = url;
+    if (/#EXT-X-STREAM-INF/.test(txt)) {   // a list of qualities: take the best
+      const lines = txt.split(/\r?\n/); let best = null, bw = -1;
+      for (let i = 0; i < lines.length; i++) if (/^#EXT-X-STREAM-INF/.test(lines[i])) {
+        const b = +((lines[i].match(/BANDWIDTH=(\d+)/) || [])[1] || 0), res = +((lines[i].match(/RESOLUTION=\d+x(\d+)/) || [])[1] || 0);
+        let u = lines[i + 1]; let k = i + 1; while (u !== undefined && (u.startsWith("#") || !u.trim())) u = lines[++k];
+        if (u && res * 1e7 + b > bw) { bw = res * 1e7 + b; best = new URL(u.trim(), url).href; }
+      }
+      if (!best) throw new Error("hls: no variant");
+      base = best; txt = await textOf(best);
+    }
+    if (/#EXT-X-KEY:METHOD=(?!NONE)/.test(txt)) throw new Error("hls: encrypted");
+    const init = (txt.match(/#EXT-X-MAP:URI="([^"]+)"/) || [])[1];
+    const segs = txt.split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("#")).map((l) => new URL(l.trim(), base).href);
+    if (!segs.length) throw new Error("hls: empty");
+    const parts = [];
+    if (init) parts.push(await bytesOf(new URL(init, base).href));
+    for (let i = 0; i < segs.length && !stopped; i++) { say("동영상 조각 받는 중… " + (i + 1) + " / " + segs.length); parts.push(await bytesOf(segs[i])); }
+    let blob;
+    const isTS = !init && parts[0] && parts[0][0] === 0x47;
+    const mux = typeof muxjs !== "undefined" ? muxjs : (pageWin && pageWin.muxjs) || null;
+    if (isTS && mux && mux.mp4 && mux.mp4.Transmuxer) {
+      say("mp4로 바꾸는 중…");
+      blob = await new Promise((res, rej) => {
+        const tm = new mux.mp4.Transmuxer({ keepOriginalTimestamps: false }), out = [];
+        let initSeg = null;
+        tm.on("data", (seg) => { if (!initSeg) initSeg = seg.initSegment; out.push(seg.data); });
+        tm.on("done", () => { if (!initSeg) return rej(new Error("hls: convert failed")); res(new Blob([initSeg, ...out], { type: "video/mp4" })); });
+        try { for (const p of parts) tm.push(p); tm.flush(); } catch (e) { rej(e); }
+      });
+    } else blob = new Blob(parts, { type: isTS ? "video/mp2t" : "video/mp4" });
+    log("hls", segs.length, "pieces", init ? "fmp4" : isTS ? (mux ? "ts->mp4" : "ts") : "?", blob.size);
+    hlsCache.set(url, blob); return blob;
+  }
+  // HLS lists the page has loaded (newest last); lists that are only one quality of an already found list are skipped
+  async function hlsFromPage(hostRe) {
+    const urls = [];
+    try { for (const e of performance.getEntriesByType("resource")) if (/\.m3u8(\?|$)/i.test(e.name) && (!hostRe || hostRe.test(new URL(e.name).hostname)) && !urls.includes(e.name)) urls.push(e.name); } catch (e) {}
+    const keep = [], children = new Set();
+    for (const u of urls) {
+      if (children.has(u.split("?")[0])) continue;
+      try {
+        const t = await textOf(u);
+        if (/#EXT-X-STREAM-INF/.test(t)) t.split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("#")).forEach((l) => children.add(new URL(l.trim(), u).href.split("?")[0]));
+        keep.push(u);
+      } catch (e) { log("hls list fail", u.slice(0, 120), e); }
+    }
+    return keep.filter((u) => !children.has(u.split("?")[0]));
   }
   async function fromNaver() {
     // the post often sits in a frame of the same site (PC blog "mainFrame", cafe "cafe_main"), sometimes one more level down
@@ -344,6 +416,21 @@ async function igcRun() {
       if (/^https?:/.test(src) && !/\.m3u8/.test(src)) addVideo({ video: src, cover: v.getAttribute("poster") });
     }
     out.unshift(...newVids);
+    const feed = !withRoots.some((x) => x.roots.length) && !!document.querySelector("video");
+    if (feed) {
+      // a short-video feed (네이버 클립·숏폼): the thumbnails around are not wanted, only the videos
+      for (let i = out.length - 1; i >= 0; i--) if (!out[i].video) out.splice(i, 1);
+      try {
+        for (const e of performance.getEntriesByType("resource")) if (/\.mp4(\?|$)/i.test(e.name) && /(pstatic\.net|naver\.(com|net))$/.test(new URL(e.name).hostname)) addVideo({ video: e.name.replace(/[?&](bytestart|byteend)=\d+/g, "") });
+      } catch (e) {}
+      if (!newVids.length) for (const u of await hlsFromPage(/(pstatic\.net|naver\.(com|net)|navercorp\.com|akamaized\.net)$/)) addVideo({ video: "hls:" + u });
+      for (const v of newVids) if (!out.includes(v)) out.push(v);
+      // the clip on screen first
+      const vis = [...document.querySelectorAll("video")].map((v) => ({ v, r: v.getBoundingClientRect() })).filter((x) => x.r.height > 100 && x.r.top < innerHeight && x.r.bottom > 0).sort((a, b) => Math.abs(a.r.top + a.r.height / 2 - innerHeight / 2) - Math.abs(b.r.top + b.r.height / 2 - innerHeight / 2))[0];
+      const poster = vis && vis.v.getAttribute("poster");
+      if (poster) { const i = out.findIndex((x) => x.img && keyOf(x.img) === keyOf(poster)); if (i > 0) out.unshift(...out.splice(i, 1)); }
+      log("naver feed videos", out.length);
+    }
     const waitPlay = playerSeen && !out.some((x) => x.video);
     log("naver items", out.length, out.slice(0, 3).map((x) => (x.alts && x.alts[0]) || x.video), "waitPlay", waitPlay);
     return { user: blogId || "naver", code: logNo, title, items: out, waitPlay };
@@ -702,6 +789,9 @@ async function igcRun() {
       out.push({ img: show, alts, video: null });
     }
     addFrameVids(null);   // videos from frames outside the content area go last
+    if (![...out].some((x) => x.video) && [...document.querySelectorAll("video")].some((v) => /^blob:/.test(v.currentSrc || v.src || ""))) {
+      for (const u of await hlsFromPage(null)) { const k = keyOf(u); if (!seen.has(k)) { seen.add(k); out.push({ img: null, video: "hls:" + u }); } }
+    }
     const h1 = (best && best.querySelector("h1, h2, .title, .subject, #bo_v_title")) || document.querySelector("h1");
     const name = location.hostname.replace(/^www\./, "").replace(/[^\w.-]/g, "");
     const stamp = (location.pathname + location.search).match(/\d{2,}/g);
@@ -789,6 +879,7 @@ async function igcRun() {
   // ---------- download pieces ----------
   const cache = new Map();
   async function grab(url) {
+    if (url && url.startsWith("hls:")) return hlsBlob(url.slice(4));
     if (cache.has(url)) return cache.get(url);
     let b = null;
     try { const r = await pfetch(url, { credentials: "omit" }); if (!r.ok) throw new Error("http " + r.status); b = await r.blob(); }
@@ -808,7 +899,7 @@ async function igcRun() {
     }
     throw last || new Error("no picture");
   }
-  const extOf = (b, fb) => ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/heic": "heic", "video/mp4": "mp4" }[b.type] || fb);
+  const extOf = (b, fb) => ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/heic": "heic", "video/mp4": "mp4", "video/mp2t": "ts" }[b.type] || fb);
   function saveBlob(blob, name) {
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.rel = "noopener";
     document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 60000);
@@ -1093,7 +1184,7 @@ async function igcRun() {
       if (n < 2) n += Math.min(2, document.querySelectorAll("img[data-src], img[data-org-src], img[data-original], img[data-lazy-src], img[data-lazy], img[data-echo]").length);
       return (lastAnswer = n >= 2 || !!document.querySelector("video, iframe[src*='player'], iframe[src*='embed'], iframe[src*='kakao'], iframe[src*='tv.naver']"));
     }
-    if (document.querySelector(NAVER_POST)) return true;
+    if (document.querySelector(NAVER_POST) || document.querySelector("video")) return true;
     for (const f of document.querySelectorAll("iframe#mainFrame, iframe#cafe_main, iframe[name=mainFrame], iframe[name=cafe_main]")) {
       try { if (f.contentDocument && f.contentDocument.querySelector(NAVER_POST)) return true; } catch (e) {}
     }
