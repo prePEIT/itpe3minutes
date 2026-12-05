@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         인스타·쓰레드·페이스북·네이버 사진·동영상 모으기
 // @namespace    igc.personal
-// @version      3.3.0
+// @version      3.4.0
 // @description  인스타그램·쓰레드·페이스북 게시물, 네이버 블로그/카페/뉴스의 사진과 동영상을 한 번에 ZIP·PDF·JPG·PNG·mp4로 저장
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
@@ -106,12 +106,12 @@ async function igcRun() {
   lock(true);
   const foot = h("div", "display:flex;align-items:center;gap:8px;margin-top:8px;font-size:11px;color:#aaa");
   const report = h("button", "border:1px solid #ccc;background:#fff;color:#333;border-radius:8px;padding:6px 10px;font:inherit;font-size:12px;cursor:pointer", "문제 보고 복사");
-  foot.append(report, h("span", "margin-left:auto", "v3.3.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
+  foot.append(report, h("span", "margin-left:auto", "v3.4.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
   panel.append(head, status, grid, tip, vidBtn, modeRow, fmtRow, btns, note, foot);
   document.body.append(panel);
   const say = (t, bad) => { status.textContent = t; status.style.color = bad ? "#c62828" : "#444"; };
   report.onclick = async () => {
-    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.3.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
+    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.4.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
     let ok = false;
     try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
       const ta = document.createElement("textarea"); ta.value = text; ta.style.cssText = "position:fixed;top:0;left:0;opacity:0"; document.body.append(ta); ta.select();
@@ -239,11 +239,16 @@ async function igcRun() {
     return [...new Set(out)];
   }
   async function naverVideo(vid, inkey) {
-    const r = await pfetch("https://apis.naver.com/rmcnmv/rmcnmv/vod/play/v2.0/" + encodeURIComponent(vid) + "?key=" + encodeURIComponent(inkey), { credentials: "include" });
-    if (!r.ok) throw new Error("naver video " + r.status);
-    const j = await r.json();
+    return naverPlay("https://apis.naver.com/rmcnmv/rmcnmv/vod/play/v2.0/" + encodeURIComponent(vid) + "?key=" + encodeURIComponent(inkey));
+  }
+  // Naver's video player asks this address for the video files (one per quality); the best mp4 is taken
+  async function naverPlay(url) {
+    let j;
+    try { const r = await pfetch(url, { credentials: "include" }); if (!r.ok) throw new Error("naver video " + r.status); j = await r.json(); }
+    catch (e) { if (!gmx) throw e; j = JSON.parse(await gmText(url)); }
+    const hgt = (v) => (v.encodingOption && v.encodingOption.height) || parseInt(v.id || (v.encodingOption && v.encodingOption.id) || "0", 10) || 0;
     const list = (j.videos && j.videos.list) || [];
-    const best = list.slice().sort((a, b) => ((b.encodingOption && b.encodingOption.height) || 0) - ((a.encodingOption && a.encodingOption.height) || 0))[0];
+    const best = list.filter((v) => v && v.source).sort((a, b) => hgt(b) - hgt(a))[0];
     return { video: best && best.source, cover: j.meta && j.meta.cover && j.meta.cover.source };
   }
   async function fromNaver() {
@@ -278,7 +283,7 @@ async function igcRun() {
             catch (e) { log("naver video fail", vid, e); }
             continue;
           }
-          if (el.closest(".se-sticker, .se-module-sticker, .se-oglink, .se-placesMap, .se-map, .se-material, .profile, .ad, .btn, button, [class*=sticker], [class*=emoticon], [class*=profile], .area_profile")) continue;
+          if (el.closest(".se-sticker, .se-module-sticker, .se-oglink, .se-placesMap, .se-map, .se-material, .profile, .ad, .btn, button, [class*=sticker], [class*=emoticon], [class*=profile], .area_profile, ._VOD_PLAYER_WRAP, .vod_player_wrap, [class*=video_area], [class*=VOD], .se-video, .media_journalistcard, .byline, [class*=journalist], [class*=reporter], .media_end_head_top, [class*=press_logo], [class*=logo]")) continue;
           const srcs = [];
           const link = el.closest("a[data-linkdata]");
           if (link) { try { const j = JSON.parse(link.getAttribute("data-linkdata")); if (j && j.src) srcs.push(j.src); } catch (e) {} }
@@ -286,7 +291,8 @@ async function igcRun() {
           const alts = naverAlts(srcs.filter(Boolean));
           if (!alts.length) continue;
           const r = el.getBoundingClientRect();
-          const postPic = blog && (el.classList.contains("se-image-resource") || el.classList.contains("egjs-visible") || !!el.closest(".se-image, .se-imageStrip, .se-imageGroup, .se-module-image, #postViewArea, .post_ct"));
+          const newsPic = !!el.closest("#dic_area, #articeBody, #articleBodyContents, .article_viewer, ._article_content") && PSTATIC.test((() => { try { return new URL(alts[0]).hostname; } catch (e) { return ""; } })()) && !(+el.getAttribute("width") > 0 && +el.getAttribute("width") < 60);
+          const postPic = newsPic || blog && (el.classList.contains("se-image-resource") || el.classList.contains("egjs-visible") || !!el.closest(".se-image, .se-imageStrip, .se-imageGroup, .se-module-image, #postViewArea, .post_ct"));
           if (!postPic && !(el.naturalWidth >= 250 || r.width >= 180 || +el.getAttribute("width") >= 180 || +el.getAttribute("data-width") >= 250)) continue;
           // the picture to show in the panel: a sharp one, never the blurred placeholder
           const show = alts.find((u) => /type=w(7|8|9)/.test(u)) || alts[alts.length - 1];
@@ -302,8 +308,40 @@ async function igcRun() {
       const m = href.match(/blog\.naver\.com\/(?:PostView\.naver\?blogId=)?([\w-]+)[\/&](?:logNo=)?(\d{6,})/) || [];
       if (m[1] && !blogId) { blogId = m[1]; logNo = m[2]; }
     }
-    log("naver items", out.length, out.slice(0, 3).map((x) => x.alts && x.alts[0]));
-    return { user: blogId || "naver", code: logNo, title, items: out };
+    // ---- videos of news articles (and any other Naver page): player data, page scripts, the player's own request, a playing <video> ----
+    const vids = [], vseen = new Set(out.filter((x) => x.video).map((x) => keyOf(x.video)));
+    const pushPair = (vid, key, thumb) => { if (vid && key && !vids.some((v) => v.vid === vid)) vids.push({ vid, key, thumb }); };
+    const playUrls = [];
+    let playerSeen = false;
+    for (const { d } of use) {
+      for (const el of d.querySelectorAll("[data-video-id], [data-vid], [data-vod-id], [data-videoid]")) {
+        const ds = el.dataset;
+        pushPair(ds.videoId || ds.vid || ds.vodId || ds.videoid, ds.inkey || ds.inKey || ds.key || ds.inkeyValue, ds.thumbnail || ds.cover || null);
+        playerSeen = true;
+      }
+      for (const sc of d.querySelectorAll("script:not([src])")) {
+        const t = sc.textContent; if (!/inkey|inKey|in_key/.test(t)) continue;
+        for (const m of t.matchAll(/["']?(?:vid|videoId|video_id|vodId|masterVid)["']?\s*[:=]\s*["']([0-9A-Fa-f]{20,})["'][\s\S]{0,600}?["']?(?:inkey|inKey|in_key)["']?\s*[:=]\s*["']([^"']{10,})["']/g)) pushPair(m[1], m[2], null);
+      }
+      if (d.querySelector("._VOD_PLAYER_WRAP, .vod_player_wrap, [class*=video_area], [class*=VideoPlayer], .u_rmc_player, .webplayer-internal-source-wrapper, video")) playerSeen = true;
+      try {
+        const w = d.defaultView;
+        for (const e of (w && w.performance ? w.performance.getEntriesByType("resource") : [])) if (/\/vod\/play\/|\/[0-9A-F]{32,}\?key=/i.test(e.name) && !playUrls.includes(e.name)) playUrls.push(e.name);
+      } catch (e) {}
+    }
+    log("naver video pairs", vids.length, "player requests", playUrls.length, "player seen", playerSeen);
+    const newVids = [];
+    const addVideo = (v) => { if (!v || !v.video || vseen.has(keyOf(v.video))) return; vseen.add(keyOf(v.video)); newVids.push({ img: v.cover || null, alts: v.cover ? naverAlts([v.cover]) : null, video: v.video }); };
+    for (const p of vids) { try { addVideo(await naverVideo(p.vid, p.key)); } catch (e) { log("naver video fail", p.vid, e); } }
+    for (const u of playUrls) { try { addVideo(await naverPlay(u)); } catch (e) { log("naver play fail", u.slice(0, 120), e); } }
+    for (const { d, roots } of use) for (const v of d.querySelectorAll("video")) {
+      const src = v.currentSrc || v.src || (v.querySelector("source") || {}).src || "";
+      if (/^https?:/.test(src) && !/\.m3u8/.test(src)) addVideo({ video: src, cover: v.getAttribute("poster") });
+    }
+    out.unshift(...newVids);
+    const waitPlay = playerSeen && !out.some((x) => x.video);
+    log("naver items", out.length, out.slice(0, 3).map((x) => (x.alts && x.alts[0]) || x.video), "waitPlay", waitPlay);
+    return { user: blogId || "naver", code: logNo, title, items: out, waitPlay };
   }
 
   // ---------- Threads ----------
@@ -534,6 +572,10 @@ async function igcRun() {
     if (post && post.code) code = post.code;
   } else if (site === "naver") {
     try { post = await fromNaver(); how = gmx ? "원본 크기로 받기" : "북마크 방식"; } catch (e) { console.warn("[인스타 사진 모으기] naver", e); post = null; }
+    if (post && post.waitPlay) {
+      if (!post.items.length) { say("동영상을 찾으려면 영상을 한 번 재생(▶)한 다음 다시 ⬇를 눌러 주세요.", true); return; }
+      how += " · 동영상은 한 번 재생한 뒤 다시 누르면 함께 받아요";
+    }
     if (post && post.code) code = post.code;
   } else {
     if (code) { try { post = await fromApi(code); how = "원본 크기"; } catch (e) { post = null; } }
