@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         인스타·쓰레드·페이스북·네이버·웹페이지 사진·동영상 모으기
 // @namespace    igc.personal
-// @version      3.9.0
+// @version      3.10.0
 // @description  인스타그램·쓰레드·페이스북 게시물, 네이버 블로그/카페/뉴스의 사진과 동영상을 한 번에 ZIP·PDF·JPG·PNG·mp4로 저장
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
@@ -112,12 +112,12 @@ async function igcRun() {
     hide.onclick = () => { try { localStorage.setItem("__igcHide", "1"); } catch (e) {} const b = document.getElementById("__igcBtn"); if (b) b.remove(); panel.remove(); };
     foot.append(hide);
   }
-  foot.append(report, h("span", "margin-left:auto", "v3.9.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
+  foot.append(report, h("span", "margin-left:auto", "v3.10.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
   panel.append(head, status, grid, tip, vidBtn, modeRow, fmtRow, btns, note, foot);
   document.body.append(panel);
   const say = (t, bad) => { status.textContent = t; status.style.color = bad ? "#c62828" : "#444"; };
   report.onclick = async () => {
-    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.9.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
+    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.10.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
     let ok = false;
     try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
       const ta = document.createElement("textarea"); ta.value = text; ta.style.cssText = "position:fixed;top:0;left:0;opacity:0"; document.body.append(ta); ta.select();
@@ -267,9 +267,56 @@ async function igcRun() {
   }
   // ---------- HLS (.m3u8) streams: download every piece and join them into one file ----------
   // fMP4 pieces join into an mp4 directly; MPEG-TS pieces are converted to mp4 with mux.js (Tampermonkey loads it), otherwise saved as .ts
+  const textCache = new Map();
   async function textOf(url) {
-    try { const r = await pfetch(url, { credentials: "omit" }); if (!r.ok) throw new Error("http " + r.status); return await r.text(); }
-    catch (e) { if (!gmx) throw e; return gmText(url); }
+    if (textCache.has(url)) return textCache.get(url);
+    let t;
+    try { const r = await pfetch(url, { credentials: "omit" }); if (!r.ok) throw new Error("http " + r.status); t = await r.text(); }
+    catch (e) { if (!gmx) throw e; t = await gmText(url); }
+    textCache.set(url, t); return t;
+  }
+  // total length of an HLS stream in seconds (a quality list: its first quality)
+  async function hlsDuration(u) {
+    try {
+      let t = await textOf(u), base = u;
+      if (/#EXT-X-STREAM-INF/.test(t)) { const l = t.split(/\r?\n/).find((x) => x.trim() && !x.startsWith("#")); if (!l) return null; base = new URL(l.trim(), u).href; t = await textOf(base); }
+      let d = 0; for (const m of t.matchAll(/#EXTINF:\s*([\d.]+)/g)) d += parseFloat(m[1]);
+      return d || null;
+    } catch (e) { return null; }
+  }
+  // short-video feeds: only the clip on screen. Its <video> plays from a blob, so the stream is recognised by its length.
+  async function feedCurrent(apiHosts, playUrls) {
+    const vids = [...document.querySelectorAll("video")].map((v) => {
+      const r = v.getBoundingClientRect();
+      const vis = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0)) * Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
+      return { v, vis };
+    }).filter((x) => x.vis > 0).sort((a, b) => (b.v.paused ? 0 : 1) - (a.v.paused ? 0 : 1) || b.vis - a.vis);
+    const V = vids[0] && vids[0].v;
+    if (!V) return [];
+    const poster = V.getAttribute("poster") || null;
+    const src = V.currentSrc || V.src || "";
+    if (/^https?:/.test(src) && !/\.m3u8/.test(src)) return [{ img: poster, video: src }];
+    const dur = isFinite(V.duration) ? V.duration : null;
+    say("보고 있는 영상을 찾는 중…");
+    // candidates, cheapest first; stop as soon as one has the same length
+    const tried = [];
+    const pick = async (list) => {
+      for (const u of list) {
+        if (tried.some((t) => t.u === u)) continue;
+        const d = await hlsDuration(u); tried.push({ u, d });
+        if (dur && d && Math.abs(d - dur) <= 0.75) return u;
+      }
+      return null;
+    };
+    let hit = await pick(await hlsFromPage(null));
+    if (!hit) for (const pu of playUrls) { try { const v = await naverPlay(pu); if (v.video && v.video.startsWith("hls:")) { hit = await pick([v.video.slice(4)]); if (hit) break; } else if (v.video && !dur) return [{ img: v.cover || poster, video: v.video }]; } catch (e) {} }
+    if (!hit) { const f = await mediaFromApis(apiHosts, 15); hit = await pick(f.filter((x) => x.hls).map((x) => x.url)); if (!hit && !f.some((x) => x.hls) && f.length) return [{ img: poster, video: f[0].url }]; }
+    log("feed current", "length", dur, "tried", tried.map((t) => (t.d ? t.d.toFixed(1) : "?")).join(","), hit ? "matched" : "no match");
+    if (!hit && tried.length) {   // nothing with the same length: the closest one
+      const best = tried.filter((t) => t.d).sort((a, b) => Math.abs(a.d - (dur || 0)) - Math.abs(b.d - (dur || 0)))[0] || tried[tried.length - 1];
+      hit = best.u;
+    }
+    return hit ? [{ img: poster, video: "hls:" + hit }] : [];
   }
   async function bytesOf(url) {
     let b; try { const r = await pfetch(url, { credentials: "omit" }); if (!r.ok) throw new Error("http " + r.status); b = await r.blob(); }
@@ -413,6 +460,14 @@ async function igcRun() {
       let href = ""; try { href = d.location.href; } catch (e) {}
       const m = href.match(/blog\.naver\.com\/(?:PostView\.naver\?blogId=)?([\w-]+)[\/&](?:logNo=)?(\d{6,})/) || [];
       if (m[1] && !blogId) { blogId = m[1]; logNo = m[2]; }
+    }
+    // ---- a short-video feed (네이버 클립·숏폼): just the clip on screen ----
+    if (!withRoots.some((x) => x.roots.length) && document.querySelector("video")) {
+      const pu = [];
+      try { for (const e of performance.getEntriesByType("resource")) if (/\/vod\/play\/|\/[0-9A-F]{32,}\?key=/i.test(e.name) && !pu.includes(e.name)) pu.push(e.name); } catch (e) {}
+      const cur = await feedCurrent(/(naver\.(com|net)|navercorp\.com|pstatic\.net)$/, pu.reverse());
+      if (!cur.length) mediaSummary();
+      return { user: "naver_clip", code: (new URLSearchParams(location.search).get("seedMediaId") || "").slice(0, 12) || null, title: "네이버 클립 · 보고 있는 영상", items: cur, waitPlay: !cur.length };
     }
     // ---- videos of news articles (and any other Naver page): player data, page scripts, the player's own request, a playing <video> ----
     const vids = [], vseen = new Set(out.filter((x) => x.video).map((x) => keyOf(x.video)));
