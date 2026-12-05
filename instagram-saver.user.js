@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         인스타·쓰레드·페이스북·네이버 사진·동영상 모으기
 // @namespace    igc.personal
-// @version      3.4.0
+// @version      3.5.0
 // @description  인스타그램·쓰레드·페이스북 게시물, 네이버 블로그/카페/뉴스의 사진과 동영상을 한 번에 ZIP·PDF·JPG·PNG·mp4로 저장
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
@@ -106,12 +106,12 @@ async function igcRun() {
   lock(true);
   const foot = h("div", "display:flex;align-items:center;gap:8px;margin-top:8px;font-size:11px;color:#aaa");
   const report = h("button", "border:1px solid #ccc;background:#fff;color:#333;border-radius:8px;padding:6px 10px;font:inherit;font-size:12px;cursor:pointer", "문제 보고 복사");
-  foot.append(report, h("span", "margin-left:auto", "v3.4.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
+  foot.append(report, h("span", "margin-left:auto", "v3.5.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
   panel.append(head, status, grid, tip, vidBtn, modeRow, fmtRow, btns, note, foot);
   document.body.append(panel);
   const say = (t, bad) => { status.textContent = t; status.style.color = bad ? "#c62828" : "#444"; };
   report.onclick = async () => {
-    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.4.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
+    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.5.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
     let ok = false;
     try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
       const ta = document.createElement("textarea"); ta.value = text; ta.style.cssText = "position:fixed;top:0;left:0;opacity:0"; document.body.append(ta); ta.select();
@@ -147,7 +147,7 @@ async function igcRun() {
     if (!r.ok) throw new Error("api " + r.status);
     const it = ((await r.json()).items || [])[0]; if (!it) throw new Error("no item");
     const list = it.carousel_media && it.carousel_media.length ? it.carousel_media : [it];
-    const items = list.map((m) => ({ img: bestUrl(m.image_versions2 && m.image_versions2.candidates), video: m.video_versions && m.video_versions.length ? bestUrl(m.video_versions) : null })).filter((x) => x.img || x.video);
+    const items = list.map((m) => { const video = m.video_versions && m.video_versions.length ? bestUrl(m.video_versions) : null; return { img: bestUrl(m.image_versions2 && m.image_versions2.candidates), video, stuck: !video && m.media_type === 2 }; }).filter((x) => x.img || x.video);
     if (!items.length) throw new Error("empty");
     return { user: it.user && it.user.username, items };
   }
@@ -347,7 +347,7 @@ async function igcRun() {
   // ---------- Threads ----------
   // The page carries the post data as JSON (same shape as Instagram: image_versions2, carousel_media, video_versions).
   const thMedia = (o) => {
-    const one = (m) => ({ img: bestUrl(m.image_versions2 && m.image_versions2.candidates), video: m.video_versions && m.video_versions.length ? bestUrl(m.video_versions) : null });
+    const one = (m) => { const video = m.video_versions && m.video_versions.length ? bestUrl(m.video_versions) : null; return { img: bestUrl(m.image_versions2 && m.image_versions2.candidates), video, stuck: !video && (m.media_type === 2 || !!(m.video_versions && m.video_versions.length === 0 && m.has_audio != null)) }; };
     const list = o.carousel_media && o.carousel_media.length ? o.carousel_media.map(one) : [one(o)];
     return list.filter((x) => x.img || x.video);
   };
@@ -357,7 +357,11 @@ async function igcRun() {
     const walk = (o, depth) => {
       if (!o || typeof o !== "object" || depth > 60) return;
       if (Array.isArray(o)) { for (const x of o) walk(x, depth + 1); return; }
-      if (isPost(o) && !posts.has(o.code)) posts.set(o.code, { code: o.code, user: o.user && o.user.username, media: thMedia(o) });
+      if (isPost(o)) {
+        const media = thMedia(o), score = (l) => l.length * 2 + l.filter((x) => x.video).length * 3;
+        const old = posts.get(o.code);
+        if (!old || score(media) > score(old.media)) posts.set(o.code, { code: o.code, user: (o.user && o.user.username) || (old && old.user), media });
+      }
       for (const k in o) {
         if (k === "thread_items" && Array.isArray(o[k])) threads.push(o[k].map((t) => t && t.post && t.post.code).filter(Boolean));
         walk(o[k], depth + 1);
@@ -583,6 +587,44 @@ async function igcRun() {
   }
   if (!post || !post.items.length) { say(site === "fb" ? "이 화면에서 페이스북 게시물 사진을 찾지 못했어요. 게시물을 눌러 크게 연 다음 다시 눌러 주세요." : site === "threads" ? "이 화면에서 쓰레드 글을 찾지 못했어요. 글을 눌러 그 글 화면을 연 다음 다시 눌러 주세요." : site === "naver" ? "이 화면에서 사진을 찾지 못했어요. 글 본문이 보이는 화면에서 다시 눌러 주세요." : "이 화면에서 게시물을 찾지 못했어요. 게시물을 눌러 크게 연 다음 다시 눌러 주세요.", true); return; }
 
+  // ---------- videos the data did not give an address for: take it from the page ----------
+  // (1) <video> elements of the post with a real address, (2) the video files the page has loaded (newest first)
+  function pageVideoUrls(scopeEl) {
+    const fromDom = [], fromNet = [];
+    const norm = (u) => { try { const x = new URL(u, location.href); x.searchParams.delete("bytestart"); x.searchParams.delete("byteend"); return x.href; } catch (e) { return null; } };
+    for (const v of (scopeEl || document).querySelectorAll("video")) {
+      if (panel.contains(v)) continue;
+      const u = v.currentSrc || v.src || (v.querySelector("source") || {}).src || "";
+      if (/^https?:/.test(u) && !/\.(m3u8|mpd)(\?|$)/.test(u)) { const n = norm(u); if (n && !fromDom.includes(n)) fromDom.push(n); }
+    }
+    try {
+      const ents = performance.getEntriesByType("resource").filter((e) => /\.mp4(\?|$)/i.test(e.name) && /(cdninstagram|fbcdn|pstatic)\./i.test(e.name)).sort((a, b) => b.startTime - a.startTime);
+      for (const e of ents) { const n = norm(e.name); if (n && !fromNet.includes(n) && !fromDom.includes(n)) fromNet.push(n); }
+    } catch (e) {}
+    return { fromDom, fromNet };
+  }
+  function postBox() {
+    if (site === "threads" && code) {
+      const a = [...document.querySelectorAll('a[href*="/post/' + code + '"]')].find((x) => x.querySelector("time"));
+      const b = a && a.closest('div[role="article"], div[data-pressable-container="true"]');
+      if (b) return b;
+      if (a) { let p = a; for (let i = 0; i < 6 && p.parentElement; i++) p = p.parentElement; return p; }
+    }
+    if (site === "fb") return fbScope();
+    if (site === "ig") return [...document.querySelectorAll('div[role="dialog"]')].pop() || document.querySelector("article") || document.querySelector("main");
+    return null;
+  }
+  {
+    const every = [...new Set([...post.items, ...(post.choices || []).flatMap((c) => c.items)])];
+    const missing = every.filter((x) => x.stuck && !x.video);
+    if (missing.length) {
+      const { fromDom, fromNet } = pageVideoUrls(postBox());
+      const used = new Set(every.filter((x) => x.video).map((x) => keyOf(x.video)));
+      const pool = [...fromDom, ...fromNet].filter((u) => !used.has(keyOf(u)));
+      log("video fill", missing.length, "dom", fromDom.length, "net", fromNet.length);
+      missing.forEach((x) => { const u = pool.shift(); if (u) { x.video = u; x.stuck = false; x.fromPage = true; } });
+    }
+  }
   let items = post.items, nVid = 0, nStuck = 0, nImg = 0, onlyVideo = false;
   const user = (post.user || site).replace(/[^\w.-]/g, "");
   const base = user + "_" + (code || new Date().toISOString().slice(0, 10).replace(/-/g, ""));
@@ -766,7 +808,7 @@ async function igcRun() {
     const parts = [];
     if (nImg) parts.push("사진 " + nImg + "장");
     if (nVid + nStuck) parts.push("동영상 " + (nVid + nStuck) + "개");
-    say(parts.join(" · ") + " · " + how);
+    say(parts.join(" · ") + " · " + how + (nStuck ? " · 동영상 " + nStuck + "개는 한 번 재생(▶)한 뒤 다시 누르면 mp4로 받아요" : ""));
     grid.textContent = "";
     vidBtn.style.display = "none"; modeRow.style.display = "none"; zipBtn.style.display = ""; pdfBtn.textContent = "PDF 저장"; imgBtn.textContent = "이미지 저장";
     // tiles: tap one to save just that one
@@ -775,7 +817,7 @@ async function igcRun() {
       if (it.img) { const im = h("img", "width:100%;height:100%;object-fit:cover;display:block"); im.src = it.img; im.alt = ""; f.append(im); }
       f.append(h("span", "position:absolute;left:4px;bottom:3px;font-size:12px;font-weight:700;color:#fff;text-shadow:0 0 3px #000", (it.video || it.stuck ? "▶ " : "") + (i + 1)));
       f.onclick = () => {
-        if (it.stuck) { say(i + 1 + "번 동영상은 이 화면에서 받을 수 없어요. 게시물을 눌러 크게 연 뒤 다시 시도해 주세요.", true); return; }
+        if (it.stuck) { say((i + 1) + "번 동영상 파일 주소를 아직 못 찾았어요. 그 영상을 한 번 재생(▶)한 뒤 ⬇를 다시 눌러 주세요.", true); return; }
         job("one", async () => { say((i + 1) + "번 받는 중…"); const f1 = await fileOf(it, i); saveBlob(f1.blob, f1.name); say("저장했어요: " + f1.name); });
       };
       grid.append(f);
