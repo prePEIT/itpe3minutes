@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         인스타·쓰레드·페이스북·네이버 사진·동영상 모으기
+// @name         인스타·쓰레드·페이스북·네이버·웹페이지 사진·동영상 모으기
 // @namespace    igc.personal
-// @version      3.5.0
+// @version      3.6.0
 // @description  인스타그램·쓰레드·페이스북 게시물, 네이버 블로그/카페/뉴스의 사진과 동영상을 한 번에 ZIP·PDF·JPG·PNG·mp4로 저장
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
@@ -12,8 +12,10 @@
 // @match        https://threads.net/*
 // @match        https://*.facebook.com/*
 // @match        https://facebook.com/*
+// @match        *://*/*
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
+// @grant        GM_registerMenuCommand
 // @connect      pstatic.net
 // @connect      naver.com
 // @connect      naver.net
@@ -31,8 +33,7 @@ async function igcRun() {
   "use strict";
   const IG_HOST = /(^|\.)instagram\.com$/, NV_HOST = /(^|\.)naver\.com$/, TH_HOST = /(^|\.)threads\.(com|net)$/, FB_HOST = /(^|\.)facebook\.com$/, PSTATIC = /(^|\.)pstatic\.net$/;
   const FB_WWW = "https://www.facebook.com";
-  const site = IG_HOST.test(location.hostname) ? "ig" : NV_HOST.test(location.hostname) ? "naver" : TH_HOST.test(location.hostname) ? "threads" : FB_HOST.test(location.hostname) ? "fb" : null;
-  if (!site) { alert("인스타그램·쓰레드·페이스북·네이버 게시물 화면에서 눌러 주세요."); return; }
+  const site = IG_HOST.test(location.hostname) ? "ig" : NV_HOST.test(location.hostname) ? "naver" : TH_HOST.test(location.hostname) ? "threads" : FB_HOST.test(location.hostname) ? "fb" : "web";
   if (window.__igcPanel) { try { window.__igcPanel.remove(); } catch (e) {} }
 
   // ---------- small helpers ----------
@@ -106,12 +107,17 @@ async function igcRun() {
   lock(true);
   const foot = h("div", "display:flex;align-items:center;gap:8px;margin-top:8px;font-size:11px;color:#aaa");
   const report = h("button", "border:1px solid #ccc;background:#fff;color:#333;border-radius:8px;padding:6px 10px;font:inherit;font-size:12px;cursor:pointer", "문제 보고 복사");
-  foot.append(report, h("span", "margin-left:auto", "v3.5.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
+  if (site === "web") {
+    const hide = h("button", "border:1px solid #ccc;background:#fff;color:#333;border-radius:8px;padding:6px 10px;font:inherit;font-size:12px;cursor:pointer", "이 사이트에서 ⬇ 숨기기");
+    hide.onclick = () => { try { localStorage.setItem("__igcHide", "1"); } catch (e) {} const b = document.getElementById("__igcBtn"); if (b) b.remove(); panel.remove(); };
+    foot.append(hide);
+  }
+  foot.append(report, h("span", "margin-left:auto", "v3.6.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
   panel.append(head, status, grid, tip, vidBtn, modeRow, fmtRow, btns, note, foot);
   document.body.append(panel);
   const say = (t, bad) => { status.textContent = t; status.style.color = bad ? "#c62828" : "#444"; };
   report.onclick = async () => {
-    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.5.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
+    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.6.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
     let ok = false;
     try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
       const ta = document.createElement("textarea"); ta.value = text; ta.style.cssText = "position:fixed;top:0;left:0;opacity:0"; document.body.append(ta); ta.select();
@@ -567,8 +573,94 @@ async function igcRun() {
     return { user: "facebook", title: who ? who.textContent.trim().slice(0, 40) : "페이스북", code: (list[0] && list[0].id) || null, items: out, partial: hidden && !scan.list ? hidden : 0 };
   }
 
+  // ---------- any other web page ----------
+  // bigger copies first: a link around the picture that points to an image file, the biggest srcset entry,
+  // a lazy-load attribute, then known thumbnail names (gnuboard "thumb-…_WxH", WordPress "-WxH"), then as shown;
+  // an http picture on an https page is also tried over https and on the page's own host
+  const IMG_EXT = /\.(jpe?g|png|gif|webp|avif|bmp|heic)(\?|#|$)/i;
+  function webAlts(el) {
+    const raw = [];
+    const a = el.closest("a[href]");
+    if (a && IMG_EXT.test(a.getAttribute("href"))) raw.push(a.getAttribute("href"));
+    const pic = el.closest("picture");
+    if (pic) for (const so of pic.querySelectorAll("source[srcset]")) raw.push(srcOf(so));
+    if (el.getAttribute("srcset")) raw.push(srcOf(el));
+    for (const k of ["data-original", "data-orig-file", "data-large-file", "data-full", "data-zoom-image", "data-src", "data-lazy-src", "data-lazy", "data-url", "data-srcset"]) {
+      const v = el.getAttribute(k); if (v) raw.push(k === "data-srcset" ? v.split(",").pop().trim().split(/\s+/)[0] : v);
+    }
+    raw.push(el.currentSrc, el.getAttribute("src"));
+    const out = [];
+    const push = (u) => { if (u && !/^(data|blob|javascript):/.test(u) && !out.includes(u)) out.push(u); };
+    for (const r of raw.filter(Boolean)) {
+      let x; try { x = new URL(r, el.ownerDocument.baseURI || location.href); } catch (e) { continue; }
+      const variants = [];
+      const p = x.pathname;
+      const g = p.replace(/\/thumb-([^/]+?)_\d+x\d+(\.\w+)$/, "/$1$2");            // gnuboard thumbnail -> original
+      if (g !== p) variants.push(g);
+      const w = p.replace(/-\d{2,4}x\d{2,4}(\.\w+)$/, "$1");                        // WordPress size copy -> original
+      if (w !== p) variants.push(w);
+      variants.push(p);
+      for (const v of variants) {
+        const y = new URL(x.href); y.pathname = v;
+        if (location.protocol === "https:" && y.protocol === "http:") { const z = new URL(y.href); z.protocol = "https:"; push(z.href); }
+        if (y.hostname.replace(/^www\./, "") === location.hostname.replace(/^www\./, "") && y.host !== location.host) { const z = new URL(y.href); z.protocol = location.protocol; z.host = location.host; push(z.href); }
+        push(y.href);
+      }
+    }
+    return out;
+  }
+  function fromWeb() {
+    const docs = [];
+    const walk = (d, depth) => { docs.push(d); if (depth > 2) return; for (const f of d.querySelectorAll("iframe")) { try { const cd = f.contentDocument; if (cd && cd.body && f.getBoundingClientRect().width > 250) walk(cd, depth + 1); } catch (e) {} } };
+    walk(document, 0);
+    const bigEnough = (el) => {
+      const r = el.getBoundingClientRect(), wAttr = +el.getAttribute("width") || 0, hAttr = +el.getAttribute("height") || 0;
+      if ((wAttr && wAttr < 120) || (hAttr && hAttr < 80)) return false;
+      if (el.naturalWidth && el.naturalWidth < 150 && el.naturalHeight < 150) return false;
+      return r.width >= 150 || el.naturalWidth >= 300 || wAttr >= 200 || (!el.complete || !el.naturalWidth) && !!(el.getAttribute("data-src") || el.getAttribute("data-original") || el.getAttribute("data-lazy-src"));
+    };
+    const junk = (el) => /logo|icon|ico_|btn|button|sprite|avatar|profile|emoji|emoticon|banner_s|spacer|blank|pixel|loading|spinner/i.test((el.className && el.className.baseVal == null ? el.className : "") + " " + (el.id || "") + " " + (el.getAttribute("src") || "")) ||
+      !!el.closest("header, nav, footer, aside, [role=banner], [role=navigation], [role=contentinfo], .header, .footer, .gnb, .lnb, .snb, #hd, #ft, #aside, .sidebar, .widget, .ad, .ads, [class*=advert], [id*=banner], [class*=banner]");
+    // the part of the page that holds the content: the candidate box with the most big pictures
+    const SEL = "article, main, [role=main], #bo_v_con, #bo_v, .view_content, .view-content, .board_view, .bbs_view, .entry-content, .post-content, .article-content, .article_body, .article-body, .post_body, .post-body, .content_view, .contents, #content, .content, #container";
+    let best = null, bestN = 0;
+    for (const d of docs) for (const box of d.querySelectorAll(SEL)) {
+      const n = [...box.querySelectorAll("img, video")].filter((e) => e.tagName === "VIDEO" || bigEnough(e)).length;
+      if (n > bestN || (n === bestN && best && best.contains(box) && n > 0)) { best = box; bestN = n; }
+    }
+    const roots = best ? [best] : docs.map((d) => d.body);
+    log("web root", best ? (best.id || best.className || best.tagName) : "body", "pictures", bestN);
+    const out = [], seen = new Set();
+    for (const root of roots) for (const el of root.querySelectorAll("img, video, a[href]")) {
+      if (panel.contains(el)) continue;
+      if (el.tagName === "A") {   // a link straight to a video file
+        const href = el.getAttribute("href") || "";
+        if (/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(href)) { try { const u = new URL(href, location.href).href; if (!seen.has(keyOf(u))) { seen.add(keyOf(u)); out.push({ img: null, video: u }); } } catch (e) {} }
+        continue;
+      }
+      if (el.tagName === "VIDEO") {
+        const u = el.currentSrc || el.src || (el.querySelector("source[src]") || {}).src || "";
+        if (/^https?:/.test(u) && !/\.(m3u8|mpd)(\?|$)/.test(u)) { if (!seen.has(keyOf(u))) { seen.add(keyOf(u)); out.push({ img: el.getAttribute("poster"), video: u }); } }
+        else if (el.getAttribute("poster")) out.push({ img: el.getAttribute("poster"), video: null, stuck: true });
+        continue;
+      }
+      if (!bigEnough(el) || junk(el)) continue;
+      const alts = webAlts(el); if (!alts.length) continue;
+      const k = keyOf(alts[alts.length - 1]); if (seen.has(k)) continue; seen.add(k);
+      const show = el.currentSrc || alts[alts.length - 1];
+      out.push({ img: show, alts, video: null });
+    }
+    const h1 = (best && best.querySelector("h1, h2, .title, .subject, #bo_v_title")) || document.querySelector("h1");
+    const name = location.hostname.replace(/^www\./, "").replace(/[^\w.-]/g, "");
+    const stamp = (location.pathname + location.search).match(/\d{2,}/g);
+    return { user: name, code: stamp ? stamp.slice(-2).join("_") : null, title: (h1 && h1.textContent.trim().replace(/\s+/g, " ").slice(0, 40)) || document.title.slice(0, 40) || name, items: out };
+  }
+
   let post = null, how = "";
-  if (site === "fb") {
+  if (site === "web") {
+    try { post = fromWeb(); how = gmx ? "원본 크기" : "북마크 방식"; } catch (e) { log("web fail", e); post = null; }
+    if (post && post.code) code = post.code;
+  } else if (site === "fb") {
     try { post = await fromFacebook(); how = post.partial ? "보이는 사진만 (+" + post.partial + "장은 못 찾음)" : "원본 크기"; } catch (e) { log("fb fail", e); post = null; }
     if (post && post.code) code = post.code;
   } else if (site === "threads") {
@@ -585,7 +677,7 @@ async function igcRun() {
     if (code) { try { post = await fromApi(code); how = "원본 크기"; } catch (e) { post = null; } }
     if (!post) { try { post = await fromPage(); how = "화면에서 가져옴"; } catch (e) { post = null; } }
   }
-  if (!post || !post.items.length) { say(site === "fb" ? "이 화면에서 페이스북 게시물 사진을 찾지 못했어요. 게시물을 눌러 크게 연 다음 다시 눌러 주세요." : site === "threads" ? "이 화면에서 쓰레드 글을 찾지 못했어요. 글을 눌러 그 글 화면을 연 다음 다시 눌러 주세요." : site === "naver" ? "이 화면에서 사진을 찾지 못했어요. 글 본문이 보이는 화면에서 다시 눌러 주세요." : "이 화면에서 게시물을 찾지 못했어요. 게시물을 눌러 크게 연 다음 다시 눌러 주세요.", true); return; }
+  if (!post || !post.items.length) { say(site === "web" ? "이 페이지에서 저장할 만한 사진이나 동영상을 찾지 못했어요." : site === "fb" ? "이 화면에서 페이스북 게시물 사진을 찾지 못했어요. 게시물을 눌러 크게 연 다음 다시 눌러 주세요." : site === "threads" ? "이 화면에서 쓰레드 글을 찾지 못했어요. 글을 눌러 그 글 화면을 연 다음 다시 눌러 주세요." : site === "naver" ? "이 화면에서 사진을 찾지 못했어요. 글 본문이 보이는 화면에서 다시 눌러 주세요." : "이 화면에서 게시물을 찾지 못했어요. 게시물을 눌러 크게 연 다음 다시 눌러 주세요.", true); return; }
 
   // ---------- videos the data did not give an address for: take it from the page ----------
   // (1) <video> elements of the post with a real address, (2) the video files the page has loaded (newest first)
@@ -628,7 +720,7 @@ async function igcRun() {
   let items = post.items, nVid = 0, nStuck = 0, nImg = 0, onlyVideo = false;
   const user = (post.user || site).replace(/[^\w.-]/g, "");
   const base = user + "_" + (code || new Date().toISOString().slice(0, 10).replace(/-/g, ""));
-  title.textContent = site === "naver" ? (post.title || "네이버") : site === "fb" ? (post.title || "페이스북") : "@" + user;
+  title.textContent = site === "naver" ? (post.title || "네이버") : site === "fb" ? (post.title || "페이스북") : site === "web" ? post.title : "@" + user;
   let choiceRow = null;
   if (post.choices) {
     // Threads: just this post, or the author's whole thread
@@ -789,7 +881,9 @@ async function igcRun() {
     const b = await grabImg(it); return { name: n + "." + extOf(b, "jpg"), blob: b };
   }
   function blocked() {
-    say(site === "naver" && !gmx
+    say(site === "web" && !gmx
+      ? "이 사이트는 사진을 다른 곳에서 가져가는 걸 막아 둬서 북마크로는 저장이 안 돼요. Tampermonkey 스크립트로 써 주세요. 지금은 사진을 길게 누르거나 우클릭해서 저장할 수 있어요."
+      : site === "naver" && !gmx
       ? "네이버 사진은 북마크로는 저장이 막혀요. Tampermonkey 스크립트로 써 주세요. 지금은 사진을 길게 누르거나 우클릭해서 저장할 수 있어요."
       : "자동 저장이 막혔어요. 아래 '문제 보고 복사'를 눌러 Claude에게 붙여 넣어 주세요. 지금은 사진을 길게 누르거나 우클릭해서 저장할 수 있어요.", true);
     report.style.display = "inline-block";
@@ -921,8 +1015,18 @@ async function igcRun() {
   }
   // on Naver, only where there is a post or article with pictures (not on mail, search and so on)
   const NAVER_POST = ".se-main-container, #postViewArea, .post_ct, #dic_area, #newsct_article, #articeBody, #articleBodyContents, .article_viewer, .ContentRenderer, .se-viewer";
+  const KNOWN = /(^|\.)(instagram\.com|threads\.(com|net)|facebook\.com)$/;
+  let lastCheck = 0, lastAnswer = false;
   function worthIt() {
-    if (!/(^|\.)naver\.com$/.test(location.hostname)) return true;
+    if (KNOWN.test(location.hostname)) return true;
+    try { if (localStorage.getItem("__igcHide") === "1") return false; } catch (e) {}
+    if (!/(^|\.)naver\.com$/.test(location.hostname)) {
+      // any other site: only on pages with a few big pictures or a video, checked every few seconds
+      const now = Date.now(); if (now - lastCheck < 3000) return lastAnswer; lastCheck = now;
+      let n = 0;
+      for (const im of document.images) { if ((im.naturalWidth >= 300 && im.naturalHeight >= 200) || (im.width >= 300 && im.height >= 200)) { if (++n >= 2) break; } }
+      return (lastAnswer = n >= 2 || !!document.querySelector("video"));
+    }
     if (document.querySelector(NAVER_POST)) return true;
     for (const f of document.querySelectorAll("iframe#mainFrame, iframe#cafe_main, iframe[name=mainFrame], iframe[name=cafe_main]")) {
       try { if (f.contentDocument && f.contentDocument.querySelector(NAVER_POST)) return true; } catch (e) {}
@@ -936,4 +1040,11 @@ async function igcRun() {
     if (b) b.style.display = window.__igcPanel && document.body.contains(window.__igcPanel) ? "none" : "block";
   }, 700);
   if (worthIt()) addButton();
+  // Tampermonkey menu: run here anyway, or bring the button back on a site where it was hidden
+  try {
+    if (typeof GM_registerMenuCommand === "function") {
+      GM_registerMenuCommand("이 페이지 사진·동영상 모으기", () => igcRun());
+      GM_registerMenuCommand("이 사이트에서 ⬇ 버튼 다시 보이기", () => { try { localStorage.removeItem("__igcHide"); } catch (e) {} lastCheck = 0; addButton(); });
+    }
+  } catch (e) {}
 })();
