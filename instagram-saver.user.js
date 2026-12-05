@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         인스타·쓰레드·페이스북·네이버·웹페이지 사진·동영상 모으기
 // @namespace    igc.personal
-// @version      3.8.0
+// @version      3.9.0
 // @description  인스타그램·쓰레드·페이스북 게시물, 네이버 블로그/카페/뉴스의 사진과 동영상을 한 번에 ZIP·PDF·JPG·PNG·mp4로 저장
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
@@ -112,12 +112,12 @@ async function igcRun() {
     hide.onclick = () => { try { localStorage.setItem("__igcHide", "1"); } catch (e) {} const b = document.getElementById("__igcBtn"); if (b) b.remove(); panel.remove(); };
     foot.append(hide);
   }
-  foot.append(report, h("span", "margin-left:auto", "v3.8.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
+  foot.append(report, h("span", "margin-left:auto", "v3.9.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
   panel.append(head, status, grid, tip, vidBtn, modeRow, fmtRow, btns, note, foot);
   document.body.append(panel);
   const say = (t, bad) => { status.textContent = t; status.style.color = bad ? "#c62828" : "#444"; };
   report.onclick = async () => {
-    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.8.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
+    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.9.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
     let ok = false;
     try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
       const ta = document.createElement("textarea"); ta.value = text; ta.style.cssText = "position:fixed;top:0;left:0;opacity:0"; document.body.append(ta); ta.select();
@@ -328,6 +328,35 @@ async function igcRun() {
     }
     return keep.filter((u) => !children.has(u.split("?")[0]));
   }
+  // the page's own data requests (newest first) are asked again and searched for video addresses
+  async function mediaFromApis(hostRe, max) {
+    const found = [];
+    let ents = [];
+    try { ents = performance.getEntriesByType("resource").filter((e) => /^(fetch|xmlhttprequest)$/.test(e.initiatorType) && !/\.(m3u8|mpd|mp4|m4s|ts|jpe?g|png|webp|gif|js|css)(\?|$)/i.test(e.name) && hostRe.test(new URL(e.name).hostname)).sort((a, b) => b.startTime - a.startTime); } catch (e) {}
+    const seenU = new Set();
+    for (const e of ents) {
+      if (seenU.has(e.name) || seenU.size >= (max || 15)) continue; seenU.add(e.name);
+      let t = ""; try { t = await pageText(e.name); } catch (er) { continue; }
+      if (!/m3u8|\.mp4/.test(t)) continue;
+      const clean = t.replace(/\\u002[fF]/g, "/").replace(/\\u0026/g, "&").replace(/\\\//g, "/");
+      for (const m of clean.matchAll(/https?:\/\/[^"'\s<>\\]+?\.(m3u8|mp4)(\?[^"'\s<>\\]*)?/g)) {
+        const u = m[0].replace(/&amp;/g, "&");
+        if (!found.some((f) => f.url === u)) found.push({ url: u, hls: m[1].toLowerCase() === "m3u8", from: e.name });
+      }
+    }
+    log("api scan", seenU.size, "requests", found.length, "video addresses");
+    return found;
+  }
+  // what the page has loaded, in short, for the problem report
+  function mediaSummary() {
+    try {
+      const ents = performance.getEntriesByType("resource");
+      const pick = ents.filter((e) => /\.(m3u8|mpd|mp4|m4s|m4v|ts)(\?|$)/i.test(e.name) || /vod|video|play|stream|clip|short/i.test(e.name)).slice(-25);
+      log("media requests", pick.map((e) => { try { const u = new URL(e.name); return e.initiatorType + " " + u.hostname + u.pathname.slice(0, 60); } catch (er) { return "?"; } }));
+      log("videos on page", [...document.querySelectorAll("video")].map((v) => (v.currentSrc || v.src || "none").slice(0, 40) + " " + Math.round(v.getBoundingClientRect().height)));
+      log("frames", [...document.querySelectorAll("iframe")].map((f) => (f.src || "about").slice(0, 80)));
+    } catch (e) {}
+  }
   async function fromNaver() {
     // the post often sits in a frame of the same site (PC blog "mainFrame", cafe "cafe_main"), sometimes one more level down
     const docs = [];
@@ -423,7 +452,14 @@ async function igcRun() {
       try {
         for (const e of performance.getEntriesByType("resource")) if (/\.mp4(\?|$)/i.test(e.name) && /(pstatic\.net|naver\.(com|net))$/.test(new URL(e.name).hostname)) addVideo({ video: e.name.replace(/[?&](bytestart|byteend)=\d+/g, "") });
       } catch (e) {}
-      if (!newVids.length) for (const u of await hlsFromPage(/(pstatic\.net|naver\.(com|net)|navercorp\.com|akamaized\.net)$/)) addVideo({ video: "hls:" + u });
+      if (!newVids.length) for (const u of await hlsFromPage(null)) addVideo({ video: "hls:" + u });
+      // a player in a frame of another address answers for itself
+      if (!newVids.length && gmx && document.querySelector("iframe")) for (const v of await askFrames(1200)) addVideo({ video: v.video, cover: v.poster });
+      // the clip list the page asked Naver for: it carries the video addresses
+      if (!newVids.length) for (const f of await mediaFromApis(/(naver\.(com|net)|navercorp\.com|pstatic\.net)$/, 15)) addVideo({ video: (f.hls ? "hls:" : "") + f.url });
+      // any video file the page itself has loaded
+      if (!newVids.length) try { for (const e of performance.getEntriesByType("resource")) if (/\.mp4(\?|$)/i.test(e.name)) addVideo({ video: e.name.replace(/[?&](bytestart|byteend)=\d+/g, "") }); } catch (e) {}
+      if (!newVids.length) mediaSummary();
       for (const v of newVids) if (!out.includes(v)) out.push(v);
       // the clip on screen first
       const vis = [...document.querySelectorAll("video")].map((v) => ({ v, r: v.getBoundingClientRect() })).filter((x) => x.r.height > 100 && x.r.top < innerHeight && x.r.bottom > 0).sort((a, b) => Math.abs(a.r.top + a.r.height / 2 - innerHeight / 2) - Math.abs(b.r.top + b.r.height / 2 - innerHeight / 2))[0];
@@ -432,6 +468,7 @@ async function igcRun() {
       log("naver feed videos", out.length);
     }
     const waitPlay = playerSeen && !out.some((x) => x.video);
+    if (waitPlay && !feed) mediaSummary();
     log("naver items", out.length, out.slice(0, 3).map((x) => (x.alts && x.alts[0]) || x.video), "waitPlay", waitPlay);
     return { user: blogId || "naver", code: logNo, title, items: out, waitPlay };
   }
@@ -811,7 +848,11 @@ async function igcRun() {
   } else if (site === "naver") {
     try { post = await fromNaver(); how = gmx ? "원본 크기로 받기" : "북마크 방식"; } catch (e) { console.warn("[인스타 사진 모으기] naver", e); post = null; }
     if (post && post.waitPlay) {
-      if (!post.items.length) { say("동영상을 찾으려면 영상을 한 번 재생(▶)한 다음 다시 ⬇를 눌러 주세요.", true); return; }
+      if (!post.items.length) {
+        const playing = [...document.querySelectorAll("video")].some((v) => !v.paused && v.currentTime > 0);
+        say(playing ? "재생 중인 영상의 파일 주소를 찾지 못했어요. 아래 '문제 보고 복사'를 눌러 Claude에게 붙여 넣어 주세요. 이 사이트에 맞게 고칠 수 있어요." : "동영상을 찾으려면 영상을 한 번 재생(▶)한 다음 다시 ⬇를 눌러 주세요.", true);
+        return;
+      }
       how += " · 동영상은 한 번 재생한 뒤 다시 누르면 함께 받아요";
     }
     if (post && post.code) code = post.code;
