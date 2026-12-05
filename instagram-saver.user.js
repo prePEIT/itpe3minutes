@@ -1,11 +1,17 @@
 // ==UserScript==
-// @name         인스타·네이버 사진·동영상 모으기
+// @name         인스타·쓰레드·페이스북·네이버 사진·동영상 모으기
 // @namespace    igc.personal
-// @version      3.1.0
-// @description  인스타그램 게시물·네이버 블로그/카페/뉴스의 사진과 동영상을 한 번에 ZIP·PDF·JPG·PNG·mp4로 저장
+// @version      3.3.0
+// @description  인스타그램·쓰레드·페이스북 게시물, 네이버 블로그/카페/뉴스의 사진과 동영상을 한 번에 ZIP·PDF·JPG·PNG·mp4로 저장
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
 // @match        https://*.naver.com/*
+// @match        https://www.threads.com/*
+// @match        https://threads.com/*
+// @match        https://www.threads.net/*
+// @match        https://threads.net/*
+// @match        https://*.facebook.com/*
+// @match        https://facebook.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      pstatic.net
@@ -13,6 +19,7 @@
 // @connect      naver.net
 // @connect      cdninstagram.com
 // @connect      fbcdn.net
+// @connect      facebook.com
 // @connect      *
 // @run-at       document-idle
 // @noframes
@@ -22,9 +29,10 @@
 (() => {
 async function igcRun() {
   "use strict";
-  const IG_HOST = /(^|\.)instagram\.com$/, NV_HOST = /(^|\.)naver\.com$/, PSTATIC = /(^|\.)pstatic\.net$/;
-  const site = IG_HOST.test(location.hostname) ? "ig" : NV_HOST.test(location.hostname) ? "naver" : null;
-  if (!site) { alert("인스타그램이나 네이버 게시물 화면에서 눌러 주세요."); return; }
+  const IG_HOST = /(^|\.)instagram\.com$/, NV_HOST = /(^|\.)naver\.com$/, TH_HOST = /(^|\.)threads\.(com|net)$/, FB_HOST = /(^|\.)facebook\.com$/, PSTATIC = /(^|\.)pstatic\.net$/;
+  const FB_WWW = "https://www.facebook.com";
+  const site = IG_HOST.test(location.hostname) ? "ig" : NV_HOST.test(location.hostname) ? "naver" : TH_HOST.test(location.hostname) ? "threads" : FB_HOST.test(location.hostname) ? "fb" : null;
+  if (!site) { alert("인스타그램·쓰레드·페이스북·네이버 게시물 화면에서 눌러 주세요."); return; }
   if (window.__igcPanel) { try { window.__igcPanel.remove(); } catch (e) {} }
 
   // ---------- small helpers ----------
@@ -46,6 +54,16 @@ async function igcRun() {
     onload: (r) => (r.status >= 200 && r.status < 300 && r.response ? res(r.response) : rej(new Error("gm " + r.status))),
     onerror: () => rej(new Error("gm error")), ontimeout: () => rej(new Error("gm timeout"))
   }));
+  const gmText = (url) => new Promise((res, rej) => gmx({
+    method: "GET", url, timeout: 60000,
+    onload: (r) => (r.status >= 200 && r.status < 300 ? res(r.responseText) : rej(new Error("gm " + r.status))),
+    onerror: () => rej(new Error("gm error")), ontimeout: () => rej(new Error("gm timeout"))
+  }));
+  // a page of the same site, as text (Tampermonkey takes over when the browser refuses)
+  async function pageText(url) {
+    try { const r = await pfetch(url, { credentials: "include" }); if (!r.ok) throw new Error("http " + r.status); return await r.text(); }
+    catch (e) { if (!gmx) throw e; return gmText(url); }
+  }
   const narrow = innerWidth < 600;
 
   // ---------- panel (bottom sheet on a phone, corner card on a PC) ----------
@@ -88,12 +106,12 @@ async function igcRun() {
   lock(true);
   const foot = h("div", "display:flex;align-items:center;gap:8px;margin-top:8px;font-size:11px;color:#aaa");
   const report = h("button", "border:1px solid #ccc;background:#fff;color:#333;border-radius:8px;padding:6px 10px;font:inherit;font-size:12px;cursor:pointer", "문제 보고 복사");
-  foot.append(report, h("span", "margin-left:auto", "v3.1.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
+  foot.append(report, h("span", "margin-left:auto", "v3.3.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
   panel.append(head, status, grid, tip, vidBtn, modeRow, fmtRow, btns, note, foot);
   document.body.append(panel);
   const say = (t, bad) => { status.textContent = t; status.style.color = bad ? "#c62828" : "#444"; };
   report.onclick = async () => {
-    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.1.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
+    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.3.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
     let ok = false;
     try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
       const ta = document.createElement("textarea"); ta.value = text; ta.style.cssText = "position:fixed;top:0;left:0;opacity:0"; document.body.append(ta); ta.select();
@@ -288,25 +306,257 @@ async function igcRun() {
     return { user: blogId || "naver", code: logNo, title, items: out };
   }
 
+  // ---------- Threads ----------
+  // The page carries the post data as JSON (same shape as Instagram: image_versions2, carousel_media, video_versions).
+  const thMedia = (o) => {
+    const one = (m) => ({ img: bestUrl(m.image_versions2 && m.image_versions2.candidates), video: m.video_versions && m.video_versions.length ? bestUrl(m.video_versions) : null });
+    const list = o.carousel_media && o.carousel_media.length ? o.carousel_media.map(one) : [one(o)];
+    return list.filter((x) => x.img || x.video);
+  };
+  function thPosts(jsons) {
+    const posts = new Map(), threads = [];
+    const isPost = (o) => typeof o.code === "string" && /^[\w-]{5,}$/.test(o.code) && ("image_versions2" in o || "carousel_media" in o || "video_versions" in o);
+    const walk = (o, depth) => {
+      if (!o || typeof o !== "object" || depth > 60) return;
+      if (Array.isArray(o)) { for (const x of o) walk(x, depth + 1); return; }
+      if (isPost(o) && !posts.has(o.code)) posts.set(o.code, { code: o.code, user: o.user && o.user.username, media: thMedia(o) });
+      for (const k in o) {
+        if (k === "thread_items" && Array.isArray(o[k])) threads.push(o[k].map((t) => t && t.post && t.post.code).filter(Boolean));
+        walk(o[k], depth + 1);
+      }
+    };
+    for (const j of jsons) walk(j, 0);
+    return { posts, threads };
+  }
+  const jsonOf = (txt) => { try { return JSON.parse(txt); } catch (e) { return null; } };
+  function thCenterCode() {
+    // the post in the middle of the screen: its time stamp links to /@user/post/CODE
+    let best = null, bestD = 1e9;
+    for (const a of document.querySelectorAll('a[href*="/post/"]')) {
+      if (!a.querySelector("time")) continue;
+      const box = a.closest('div[role="article"], div[data-pressable-container="true"]') || a.parentElement;
+      const r = box.getBoundingClientRect(); if (!r.height) continue;
+      const d = r.top <= innerHeight / 2 && r.bottom >= innerHeight / 2 ? 0 : Math.min(Math.abs(r.top - innerHeight / 2), Math.abs(r.bottom - innerHeight / 2));
+      if (d < bestD) { bestD = d; best = a.getAttribute("href"); }
+    }
+    return best;
+  }
+  async function fromThreads() {
+    let path = location.pathname;
+    if (!/\/post\/[\w-]{5,}/.test(path)) path = thCenterCode() || "";
+    const m = path.match(/\/@([\w.]+)\/post\/([\w-]{5,})/);
+    if (!m) throw new Error("no threads post");
+    const author = m[1], tcode = m[2];
+    log("threads", author, tcode);
+    // 1) the data already in this page; 2) if the page was reached by clicking around, the post's own page
+    let jsons = [...document.querySelectorAll('script[type="application/json"]')].filter((sc) => sc.textContent.includes(tcode)).map((sc) => jsonOf(sc.textContent)).filter(Boolean);
+    let found = thPosts(jsons);
+    if (!found.posts.has(tcode)) {
+      try {
+        const html = await (await pfetch("/@" + author + "/post/" + tcode, { credentials: "include" })).text();
+        jsons = [...html.matchAll(/<script type="application\/json"[^>]*>([\s\S]*?)<\/script>/g)].map((x) => x[1]).filter((t) => t.includes(tcode)).map(jsonOf).filter(Boolean);
+        found = thPosts(jsons);
+        log("threads page fetch", jsons.length, "json blocks");
+      } catch (e) { log("threads page fetch fail", e); }
+    }
+    const main = found.posts.get(tcode);
+    if (main && main.media.length) {
+      // the author's own continuation of the thread (1/13, 2/13 …), in order
+      const line = found.threads.find((t) => t.includes(tcode)) || [tcode];
+      const chain = line.map((c) => found.posts.get(c)).filter((p) => p && p.user === (main.user || author));
+      const chainItems = chain.flatMap((p) => p.media);
+      log("threads json", main.media.length, "chain", chain.length, chainItems.length);
+      const choices = chainItems.length > main.media.length ? [{ label: "이 글만", items: main.media }, { label: "이어진 글 " + chain.length + "개 전체", items: chainItems }] : null;
+      return { user: main.user || author, code: tcode, items: main.media, choices, how: "원본 크기" };
+    }
+    // 3) what is on the screen
+    const link = [...document.querySelectorAll('a[href*="/post/' + tcode + '"]')].find((a) => a.querySelector("time")) || document.querySelector('a[href*="/post/' + tcode + '"]');
+    let box = link && (link.closest('div[role="article"], div[data-pressable-container="true"]'));
+    if (!box && link) { box = link; for (let i = 0; i < 6 && box.parentElement; i++) box = box.parentElement; }
+    if (!box) box = document.querySelector("main") || document.body;
+    const out = [], seen = new Set();
+    for (const el of box.querySelectorAll("picture img, img, video")) {
+      if (panel.contains(el)) continue;
+      let img = null, video = null;
+      if (el.tagName === "VIDEO") {
+        const s = el.currentSrc || el.src || (el.querySelector("source") || {}).src || "";
+        if (/^https?:/.test(s)) video = s;
+        img = el.getAttribute("poster");
+        if (!video && !img) continue;
+      } else {
+        if (/프로필 사진|profile picture/i.test(el.alt || "")) continue;
+        const r = el.getBoundingClientRect();
+        if (!(r.width >= 150 || el.naturalWidth >= 300)) continue;
+        img = srcOf(el);
+      }
+      const k = keyOf(video || img); if (seen.has(k)) continue; seen.add(k);
+      out.push({ img, video, stuck: !video && el.tagName === "VIDEO" });
+    }
+    log("threads dom", out.length);
+    return { user: author, code: tcode, items: out, how: "화면에서 가져옴" };
+  }
+
+  // ---------- Facebook ----------
+  // Pictures in a post are links to photo pages (fbid). The post's own data (JSON in the page) or each photo page gives the full-size picture.
+  const scriptJsons = (html) => [...html.matchAll(/<script type="application\/json"[^>]*>([\s\S]*?)<\/script>/g)].map((x) => jsonOf(x[1])).filter(Boolean);
+  const docJsons = (doc, need) => [...doc.querySelectorAll('script[type="application/json"]')].filter((sc) => !need || need.some((n) => sc.textContent.includes(n))).map((sc) => jsonOf(sc.textContent)).filter(Boolean);
+  const fbBigPic = (o) => {
+    let best = null;
+    for (const k of ["image", "viewer_image", "photo_image", "large_share_image", "full_image", "image_high_res"]) {
+      const v = o && o[k];
+      if (v && typeof v.uri === "string" && (!best || (v.width || 0) * (v.height || 0) > (best.width || 0) * (best.height || 0))) best = v;
+    }
+    return best && best.uri;
+  };
+  const fbVideoUrl = (o) => {
+    let found = null;
+    const look = (x, d) => {
+      if (found || !x || typeof x !== "object" || d > 4) return;
+      for (const k of ["browser_native_hd_url", "playable_url_quality_hd", "hd_src", "browser_native_sd_url", "playable_url", "sd_src"]) if (typeof x[k] === "string" && /^https?:/.test(x[k])) { found = x[k]; return; }
+      for (const k in x) if (typeof x[k] === "object") look(x[k], d + 1);
+    };
+    look(o, 0); return found;
+  };
+  // walk JSON: every object with one of the wanted ids, and every list of the post's pictures (all_subattachments)
+  function fbScan(jsons, ids) {
+    const byId = new Map(), lists = [];
+    const walk = (o, d) => {
+      if (!o || typeof o !== "object" || d > 80) return;
+      if (Array.isArray(o)) { for (const x of o) walk(x, d + 1); return; }
+      if (typeof o.id === "string" && ids.has(o.id)) {
+        const cur = byId.get(o.id) || {};
+        cur.img = cur.img || fbBigPic(o); cur.video = cur.video || (o.__typename === "Video" || /video/i.test(o.__typename || "") ? fbVideoUrl(o) : null);
+        byId.set(o.id, cur);
+      }
+      if (o.all_subattachments && Array.isArray(o.all_subattachments.nodes)) {
+        const nodes = o.all_subattachments.nodes.map((n) => n && n.media).filter((m) => m && m.id);
+        if (nodes.some((m) => ids.has(m.id))) lists.push(nodes.map((m) => ({ id: m.id, img: fbBigPic(m), video: /video/i.test(m.__typename || "") ? fbVideoUrl(m) : null, isVideo: /video/i.test(m.__typename || "") })));
+      }
+      for (const k in o) walk(o[k], d + 1);
+    };
+    for (const j of jsons) walk(j, 0);
+    return { byId, list: lists.sort((a, b) => b.length - a.length)[0] || null };
+  }
+  const fbIdOf = (href) => {
+    try {
+      const u = new URL(href, location.href);
+      const p = u.searchParams.get("fbid") || u.searchParams.get("v") || u.searchParams.get("story_fbid");
+      if (/^\d{5,}$/.test(p || "") && !u.searchParams.get("story_fbid")) return { id: p, video: /\/watch|\/video/.test(u.pathname) || u.searchParams.has("v") };
+      const m = u.pathname.match(/\/(?:photos\/(?:[^/]+\/)?|videos\/(?:[^/]+\/)?|reel\/|watch\/)(\d{5,})/);
+      if (m) return { id: m[1], video: /\/(videos|reel|watch)\//.test(u.pathname) };
+    } catch (e) {}
+    return null;
+  };
+  function fbScope() {
+    const dlg = [...document.querySelectorAll('div[role="dialog"]')].filter((d) => !panel.contains(d) && d.getBoundingClientRect().width > 400 && d.querySelector('a[href*="/photo"], a[href*="fbid="], a[href*="/videos/"], a[href*="/reel/"], video, img')).pop();
+    if (dlg) return dlg;
+    const SEL = 'div[role="article"], div[aria-posinset], div[data-pagelet^="FeedUnit"], article, div[data-tracking-duration-id]';
+    let best = null, bestD = 1e9;
+    for (const a of document.querySelectorAll(SEL)) {
+      if (a.parentElement && a.parentElement.closest(SEL)) continue;   // a comment inside a post
+      const r = a.getBoundingClientRect(); if (r.height < 80) continue;
+      const d = r.top <= innerHeight / 2 && r.bottom >= innerHeight / 2 ? 0 : Math.min(Math.abs(r.top - innerHeight / 2), Math.abs(r.bottom - innerHeight / 2));
+      if (d < bestD) { bestD = d; best = a; }
+    }
+    return best || document.querySelector('div[role="main"]') || document.body;
+  }
+  async function fromFacebook() {
+    const scope = fbScope();
+    const inComment = (el) => !!el.closest('[role="article"][aria-label*="댓글"], [role="article"][aria-label*="omment"], [role="complementary"], ul[role="list"] [role="article"]');
+    // the post's pictures and videos, in the order they appear
+    const order = [], seen = new Map(); let hidden = 0;
+    for (const a of scope.querySelectorAll('a[href]')) {
+      if (panel.contains(a) || inComment(a)) continue;
+      const f = fbIdOf(a.getAttribute("href")); if (!f) continue;
+      const img = a.querySelector("img");
+      if (!f.video && !img) continue;
+      const more = (a.textContent.match(/^\s*\+\s*(\d+)\s*$/) || [])[1]; if (more) hidden = +more;
+      if (!seen.has(f.id)) { const pv = a.querySelector("video"); const it = { id: f.id, isVideo: f.video, thumb: img ? (srcOf(img) || img.src) : pv ? pv.getAttribute("poster") : null }; seen.set(f.id, it); order.push(it); }
+    }
+    const vEl = [...scope.querySelectorAll("video")].find((v) => !panel.contains(v) && !inComment(v));
+    log("fb scope", scope.getAttribute("role") || scope.tagName, "links", order.map((x) => x.id + (x.isVideo ? "v" : "")), "hidden", hidden, "video el", !!vEl);
+    const ids = new Set(order.map((x) => x.id));
+    // 1) data already in the page; 2) the post's own page (all pictures, also the "+N" ones)
+    let scan = fbScan(docJsons(document, [...ids]), ids);
+    if ((!scan.list && hidden) || ![...ids].every((id) => scan.byId.get(id) && (scan.byId.get(id).img || scan.byId.get(id).video))) {
+      const link = [...scope.querySelectorAll('a[href*="/posts/"], a[href*="permalink"], a[href*="story_fbid"], a[href*="/permalink/"]')].map((a) => a.href).find(Boolean)
+        || (/\/(posts|permalink)/.test(location.pathname) ? location.href : null);
+      if (link) {
+        try {
+          say("원본 사진 찾는 중…");
+          const more = fbScan(scriptJsons(await pageText(link.replace(/^https?:\/\/[^/]+/, location.origin))), ids);
+          if (more.list) scan.list = more.list;
+          more.byId.forEach((v, k) => { const cur = scan.byId.get(k) || {}; scan.byId.set(k, { img: cur.img || v.img, video: cur.video || v.video }); });
+          log("fb post page", link.slice(0, 120), "list", more.list ? more.list.length : 0);
+        } catch (e) { log("fb post page fail", e); }
+      }
+    }
+    const list = scan.list || order.map((x) => ({ id: x.id, isVideo: x.isVideo }));
+    // 3) anything still missing: open its own photo / video page
+    const out = [];
+    for (let i = 0; i < list.length && !stopped; i++) {
+      const m = list[i], known = scan.byId.get(m.id) || {}, shown = seen.get(m.id);
+      let img = m.img || known.img, video = m.video || known.video;
+      const isVideo = m.isVideo || (shown && shown.isVideo);
+      if ((!img && !isVideo) || (isVideo && !video)) {
+        say("원본 찾는 중… " + (i + 1) + " / " + list.length);
+        const url = FB_WWW + (isVideo ? "/watch/?v=" : "/photo/?fbid=") + m.id;
+        try {
+          const one = fbScan(scriptJsons(await pageText(url)), new Set([m.id])).byId.get(m.id) || {};
+          img = img || one.img; video = video || one.video;
+          log("fb single", m.id, img ? "pic" : "-", video ? "video" : "-");
+        } catch (e) { log("fb single fail", m.id, e); }
+      }
+      img = img || (shown && shown.thumb);
+      if (img || video) out.push({ img, video, alts: img && shown && shown.thumb && shown.thumb !== img ? [img, shown.thumb] : null });
+    }
+    // a video in the post with no link to its own page: its address may be in the page data
+    if (!out.length && vEl) {
+      const s = vEl.currentSrc || vEl.src || "";
+      out.push(/^https?:/.test(s) ? { img: vEl.getAttribute("poster"), video: s } : { img: vEl.getAttribute("poster"), video: null, stuck: true });
+    }
+    // nothing linked at all (a page laid out differently): the big pictures on screen
+    if (!out.length) for (const im of scope.querySelectorAll("img")) {
+      if (panel.contains(im) || inComment(im)) continue;
+      const r = im.getBoundingClientRect(); if (r.width < 200 && im.naturalWidth < 400) continue;
+      out.push({ img: srcOf(im) || im.src, video: null });
+    }
+    const who = scope.querySelector('h2 a, h3 a, strong a, a[role="link"] strong, h2, h3');
+    return { user: "facebook", title: who ? who.textContent.trim().slice(0, 40) : "페이스북", code: (list[0] && list[0].id) || null, items: out, partial: hidden && !scan.list ? hidden : 0 };
+  }
+
   let post = null, how = "";
-  if (site === "naver") {
+  if (site === "fb") {
+    try { post = await fromFacebook(); how = post.partial ? "보이는 사진만 (+" + post.partial + "장은 못 찾음)" : "원본 크기"; } catch (e) { log("fb fail", e); post = null; }
+    if (post && post.code) code = post.code;
+  } else if (site === "threads") {
+    try { post = await fromThreads(); how = post.how; } catch (e) { log("threads fail", e); post = null; }
+    if (post && post.code) code = post.code;
+  } else if (site === "naver") {
     try { post = await fromNaver(); how = gmx ? "원본 크기로 받기" : "북마크 방식"; } catch (e) { console.warn("[인스타 사진 모으기] naver", e); post = null; }
     if (post && post.code) code = post.code;
   } else {
     if (code) { try { post = await fromApi(code); how = "원본 크기"; } catch (e) { post = null; } }
     if (!post) { try { post = await fromPage(); how = "화면에서 가져옴"; } catch (e) { post = null; } }
   }
-  if (!post || !post.items.length) { say(site === "naver" ? "이 화면에서 사진을 찾지 못했어요. 글 본문이 보이는 화면에서 다시 눌러 주세요." : "이 화면에서 게시물을 찾지 못했어요. 게시물을 눌러 크게 연 다음 다시 눌러 주세요.", true); return; }
+  if (!post || !post.items.length) { say(site === "fb" ? "이 화면에서 페이스북 게시물 사진을 찾지 못했어요. 게시물을 눌러 크게 연 다음 다시 눌러 주세요." : site === "threads" ? "이 화면에서 쓰레드 글을 찾지 못했어요. 글을 눌러 그 글 화면을 연 다음 다시 눌러 주세요." : site === "naver" ? "이 화면에서 사진을 찾지 못했어요. 글 본문이 보이는 화면에서 다시 눌러 주세요." : "이 화면에서 게시물을 찾지 못했어요. 게시물을 눌러 크게 연 다음 다시 눌러 주세요.", true); return; }
 
-  const items = post.items;
-  const user = (post.user || (site === "naver" ? "naver" : "instagram")).replace(/[^\w.-]/g, "");
+  let items = post.items, nVid = 0, nStuck = 0, nImg = 0, onlyVideo = false;
+  const user = (post.user || site).replace(/[^\w.-]/g, "");
   const base = user + "_" + (code || new Date().toISOString().slice(0, 10).replace(/-/g, ""));
-  const nVid = items.filter((x) => x.video).length, nStuck = items.filter((x) => x.stuck).length, nImg = items.length - nVid - nStuck;
-  title.textContent = site === "naver" ? (post.title || "네이버") : "@" + user;
-  const parts = [];
-  if (nImg) parts.push("사진 " + nImg + "장");
-  if (nVid + nStuck) parts.push("동영상 " + (nVid + nStuck) + "개");
-  say(parts.join(" · ") + " · " + how);
+  title.textContent = site === "naver" ? (post.title || "네이버") : site === "fb" ? (post.title || "페이스북") : "@" + user;
+  let choiceRow = null;
+  if (post.choices) {
+    // Threads: just this post, or the author's whole thread
+    const row = h("div", "display:flex;gap:6px;margin-bottom:8px");
+    post.choices.forEach((c, k) => {
+      const b = h("button", "flex:1;border:1px solid #ccc;border-radius:10px;min-height:" + (narrow ? 42 : 34) + "px;font:inherit;font-size:13px;font-weight:700;cursor:pointer;background:#fff;color:#333", c.label);
+      b.onclick = () => { if (busy) return; items = c.items; row.querySelectorAll("button").forEach((x, j) => { x.style.background = j === k ? "#111" : "#fff"; x.style.color = j === k ? "#fff" : "#333"; }); render(); };
+      row.append(b);
+    });
+    panel.insertBefore(row, grid);
+    choiceRow = row;
+  }
 
   // ---------- download pieces ----------
   const cache = new Map();
@@ -469,27 +719,38 @@ async function igcRun() {
     busy = false; lock(false);
   }
 
-  // tiles: tap one to save just that one
-  items.forEach((it, i) => {
-    const f = h("button", "position:relative;aspect-ratio:4/5;background:#ddd;border:0;padding:0;border-radius:6px;overflow:hidden;cursor:pointer");
-    if (it.img) { const im = h("img", "width:100%;height:100%;object-fit:cover;display:block"); im.src = it.img; im.alt = ""; f.append(im); }
-    f.append(h("span", "position:absolute;left:4px;bottom:3px;font-size:12px;font-weight:700;color:#fff;text-shadow:0 0 3px #000", (it.video || it.stuck ? "▶ " : "") + (i + 1)));
-    f.onclick = () => {
-      if (it.stuck) { say(i + 1 + "번 동영상은 이 화면에서 받을 수 없어요. 게시물을 눌러 크게 연 뒤 다시 시도해 주세요.", true); return; }
-      job("one", async () => { say((i + 1) + "번 받는 중…"); const f1 = await fileOf(it, i); saveBlob(f1.blob, f1.name); say("저장했어요: " + f1.name); });
-    };
-    grid.append(f);
-  });
-  tip.style.display = items.length > 1 ? "block" : "none";
-  const onlyVideo = items.length === 1 && (items[0].video || items[0].stuck);
-  if (nVid) { vidBtn.style.display = "block"; vidBtn.textContent = nVid > 1 ? "동영상 " + nVid + "개 모두 저장 (mp4)" : "동영상 저장 (mp4)"; }
-  if (nVid) modeRow.style.display = "flex";
-  if (onlyVideo) { zipBtn.style.display = "none"; if (nVid) { pdfBtn.textContent = "장면 PDF"; imgBtn.textContent = "장면 이미지"; } }
-  note.textContent = nVid
-    ? "PDF·이미지에는 동영상이 장면별 사진으로 들어가요. 움직임이 많은 영상은 'N초마다'가 나아요." + (onlyVideo ? "" : " ZIP에는 사진·mp4 파일이 그대로 들어가요.")
-    : "ZIP은 원본 파일을 한 묶음으로, 이미지 저장은 한 장씩 따로, PDF는 한 장이 한 페이지예요.";
-  if (!narrow) note.textContent += " 이미지를 처음 여러 장 받을 때 브라우저가 '여러 파일 다운로드'를 물으면 허용을 누르세요.";
-  if (nStuck && !nVid) note.textContent = "이 화면에서는 동영상을 받을 수 없어요. 게시물을 눌러 크게 연 뒤(주소에 /p/ 또는 /reel/) 다시 눌러 주세요.";
+  function render() {
+    nVid = items.filter((x) => x.video).length; nStuck = items.filter((x) => x.stuck).length; nImg = items.length - nVid - nStuck;
+    const parts = [];
+    if (nImg) parts.push("사진 " + nImg + "장");
+    if (nVid + nStuck) parts.push("동영상 " + (nVid + nStuck) + "개");
+    say(parts.join(" · ") + " · " + how);
+    grid.textContent = "";
+    vidBtn.style.display = "none"; modeRow.style.display = "none"; zipBtn.style.display = ""; pdfBtn.textContent = "PDF 저장"; imgBtn.textContent = "이미지 저장";
+    // tiles: tap one to save just that one
+    items.forEach((it, i) => {
+      const f = h("button", "position:relative;aspect-ratio:4/5;background:#ddd;border:0;padding:0;border-radius:6px;overflow:hidden;cursor:pointer");
+      if (it.img) { const im = h("img", "width:100%;height:100%;object-fit:cover;display:block"); im.src = it.img; im.alt = ""; f.append(im); }
+      f.append(h("span", "position:absolute;left:4px;bottom:3px;font-size:12px;font-weight:700;color:#fff;text-shadow:0 0 3px #000", (it.video || it.stuck ? "▶ " : "") + (i + 1)));
+      f.onclick = () => {
+        if (it.stuck) { say(i + 1 + "번 동영상은 이 화면에서 받을 수 없어요. 게시물을 눌러 크게 연 뒤 다시 시도해 주세요.", true); return; }
+        job("one", async () => { say((i + 1) + "번 받는 중…"); const f1 = await fileOf(it, i); saveBlob(f1.blob, f1.name); say("저장했어요: " + f1.name); });
+      };
+      grid.append(f);
+    });
+    tip.style.display = items.length > 1 ? "block" : "none";
+    onlyVideo = items.length === 1 && (items[0].video || items[0].stuck);
+    if (nVid) { vidBtn.style.display = "block"; vidBtn.textContent = nVid > 1 ? "동영상 " + nVid + "개 모두 저장 (mp4)" : "동영상 저장 (mp4)"; }
+    if (nVid) modeRow.style.display = "flex";
+    if (onlyVideo) { zipBtn.style.display = "none"; if (nVid) { pdfBtn.textContent = "장면 PDF"; imgBtn.textContent = "장면 이미지"; } }
+    note.textContent = nVid
+      ? "PDF·이미지에는 동영상이 장면별 사진으로 들어가요. 움직임이 많은 영상은 'N초마다'가 나아요." + (onlyVideo ? "" : " ZIP에는 사진·mp4 파일이 그대로 들어가요.")
+      : "ZIP은 원본 파일을 한 묶음으로, 이미지 저장은 한 장씩 따로, PDF는 한 장이 한 페이지예요.";
+    if (!narrow) note.textContent += " 이미지를 처음 여러 장 받을 때 브라우저가 '여러 파일 다운로드'를 물으면 허용을 누르세요.";
+    if (nStuck && !nVid) note.textContent = "이 화면에서는 동영상을 받을 수 없어요. 게시물을 눌러 크게 연 뒤(주소에 /p/ 또는 /reel/) 다시 눌러 주세요.";
+
+  }
+  if (choiceRow) choiceRow.lastChild.click(); else render();   // Threads: the whole thread by default
   lock(false);
 
   vidBtn.onclick = () => job("video", async () => {
