@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         인스타·쓰레드·페이스북·네이버·웹페이지 사진·동영상 모으기
 // @namespace    igc.personal
-// @version      3.6.0
+// @version      3.7.0
 // @description  인스타그램·쓰레드·페이스북 게시물, 네이버 블로그/카페/뉴스의 사진과 동영상을 한 번에 ZIP·PDF·JPG·PNG·mp4로 저장
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
@@ -24,7 +24,6 @@
 // @connect      facebook.com
 // @connect      *
 // @run-at       document-idle
-// @noframes
 // @updateURL    https://raw.githubusercontent.com/prePEIT/itpe3minutes/main/instagram-saver.user.js
 // @downloadURL  https://raw.githubusercontent.com/prePEIT/itpe3minutes/main/instagram-saver.user.js
 // ==/UserScript==
@@ -112,12 +111,12 @@ async function igcRun() {
     hide.onclick = () => { try { localStorage.setItem("__igcHide", "1"); } catch (e) {} const b = document.getElementById("__igcBtn"); if (b) b.remove(); panel.remove(); };
     foot.append(hide);
   }
-  foot.append(report, h("span", "margin-left:auto", "v3.6.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
+  foot.append(report, h("span", "margin-left:auto", "v3.7.0 · " + (typeof GM_xmlhttpRequest === "function" || (typeof GM !== "undefined" && GM) ? "Tampermonkey" : "북마크")));
   panel.append(head, status, grid, tip, vidBtn, modeRow, fmtRow, btns, note, foot);
   document.body.append(panel);
   const say = (t, bad) => { status.textContent = t; status.style.color = bad ? "#c62828" : "#444"; };
   report.onclick = async () => {
-    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.6.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
+    const text = ["[인스타·네이버 사진 모으기 문제 보고]", "버전 v3.7.0 / " + (typeof gmx !== "undefined" && gmx ? "Tampermonkey" : "북마크"), "주소 " + location.href, "브라우저 " + navigator.userAgent, ...LOG].join("\n");
     let ok = false;
     try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
       const ta = document.createElement("textarea"); ta.value = text; ta.style.cssText = "position:fixed;top:0;left:0;opacity:0"; document.body.append(ta); ta.select();
@@ -578,6 +577,18 @@ async function igcRun() {
   // a lazy-load attribute, then known thumbnail names (gnuboard "thumb-…_WxH", WordPress "-WxH"), then as shown;
   // an http picture on an https page is also tried over https and on the page's own host
   const IMG_EXT = /\.(jpe?g|png|gif|webp|avif|bmp|heic)(\?|#|$)/i;
+  const looksPic = (v) => !!v && /^(https?:)?\/\/|^\//.test(v.trim()) && (IMG_EXT.test(v) || /[?&](fname|url|src|image|img)=https?/i.test(v) || /\/(thumb|image|img|photo|upload|data\/file|data\/editor)/i.test(v));
+  function lazyAttrs(el) {
+    const out = [];
+    for (const at of el.attributes) {
+      if (!/^data-/.test(at.name) || /width|height|size|alt|title|id$/i.test(at.name)) continue;
+      const v = at.value.trim();
+      if (/srcset/i.test(at.name)) { const last = v.split(",").pop().trim().split(/\s+/)[0]; if (looksPic(last)) out.push(last); }
+      else if (looksPic(v)) out.push(v);
+    }
+    // the most "original"-sounding names first
+    return out.sort((a, b) => 0);
+  }
   function webAlts(el) {
     const raw = [];
     const a = el.closest("a[href]");
@@ -585,14 +596,17 @@ async function igcRun() {
     const pic = el.closest("picture");
     if (pic) for (const so of pic.querySelectorAll("source[srcset]")) raw.push(srcOf(so));
     if (el.getAttribute("srcset")) raw.push(srcOf(el));
-    for (const k of ["data-original", "data-orig-file", "data-large-file", "data-full", "data-zoom-image", "data-src", "data-lazy-src", "data-lazy", "data-url", "data-srcset"]) {
-      const v = el.getAttribute(k); if (v) raw.push(k === "data-srcset" ? v.split(",").pop().trim().split(/\s+/)[0] : v);
-    }
+    for (const k of ["data-org-src", "data-original", "data-orig-file", "data-large-file", "data-full", "data-zoom-image", "data-origin", "data-orig"]) { const v = el.getAttribute(k); if (looksPic(v)) raw.push(v); }
+    raw.push(...lazyAttrs(el));
     raw.push(el.currentSrc, el.getAttribute("src"));
     const out = [];
     const push = (u) => { if (u && !/^(data|blob|javascript):/.test(u) && !out.includes(u)) out.push(u); };
     for (const r of raw.filter(Boolean)) {
       let x; try { x = new URL(r, el.ownerDocument.baseURI || location.href); } catch (e) { continue; }
+      for (const k of ["fname", "url", "src", "image", "img", "u"]) {
+        const inner = x.searchParams.get(k);
+        if (inner && /^https?:\/\//i.test(inner)) { try { push(new URL(inner).href); } catch (e) {} }
+      }
       const variants = [];
       const p = x.pathname;
       const g = p.replace(/\/thumb-([^/]+?)_\d+x\d+(\.\w+)$/, "/$1$2");            // gnuboard thumbnail -> original
@@ -609,7 +623,30 @@ async function igcRun() {
     }
     return out;
   }
-  function fromWeb() {
+  async function preloadLazy(root) {
+    const pending = [...root.querySelectorAll("img")].filter((im) => (!im.complete || im.naturalWidth <= 2) || lazyAttrs(im).length && !im.naturalWidth).length;
+    const vids = root.querySelectorAll("video, iframe").length;
+    if (!pending && !vids) return;
+    const doc = root.ownerDocument, win = doc.defaultView || window;
+    const start = win.scrollY, r = root.getBoundingClientRect(), top = r.top + win.scrollY, bottom = r.bottom + win.scrollY, step = Math.max(300, win.innerHeight * 0.8);
+    say("사진을 끝까지 불러오는 중… (화면이 잠깐 움직여요)");
+    for (let y = Math.max(0, top - 100), n = 0; y < bottom && n < 80 && !stopped; y += step, n++) { win.scrollTo(0, y); await sleep(180); }
+    win.scrollTo(0, bottom); await sleep(500);
+    win.scrollTo(0, start); await sleep(250);
+    log("preload", pending, "pending pictures", vids, "players");
+  }
+  // videos inside embedded players from other sites: the script copy running in that frame answers (Tampermonkey only)
+  function askFrames(ms) {
+    return new Promise((res) => {
+      const got = [], id = Math.random().toString(36).slice(2);
+      const on = (e) => { const d = e.data; if (d && d.__igc === "videos" && d.id === id && Array.isArray(d.list)) for (const v of d.list) if (v && v.video && !got.some((g) => g.video === v.video)) got.push({ video: v.video, poster: v.poster, win: e.source }); };
+      window.addEventListener("message", on);
+      const send = (w, depth) => { for (let i = 0; i < w.frames.length; i++) { try { w.frames[i].postMessage({ __igc: "ask", id }, "*"); if (depth < 2) send(w.frames[i], depth + 1); } catch (e) {} } };
+      send(window, 0);
+      setTimeout(() => { window.removeEventListener("message", on); res(got); }, ms);
+    });
+  }
+  async function fromWeb() {
     const docs = [];
     const walk = (d, depth) => { docs.push(d); if (depth > 2) return; for (const f of d.querySelectorAll("iframe")) { try { const cd = f.contentDocument; if (cd && cd.body && f.getBoundingClientRect().width > 250) walk(cd, depth + 1); } catch (e) {} } };
     walk(document, 0);
@@ -617,22 +654,35 @@ async function igcRun() {
       const r = el.getBoundingClientRect(), wAttr = +el.getAttribute("width") || 0, hAttr = +el.getAttribute("height") || 0;
       if ((wAttr && wAttr < 120) || (hAttr && hAttr < 80)) return false;
       if (el.naturalWidth && el.naturalWidth < 150 && el.naturalHeight < 150) return false;
-      return r.width >= 150 || el.naturalWidth >= 300 || wAttr >= 200 || (!el.complete || !el.naturalWidth) && !!(el.getAttribute("data-src") || el.getAttribute("data-original") || el.getAttribute("data-lazy-src"));
+      return r.width >= 150 || el.naturalWidth >= 300 || wAttr >= 200 || (!el.complete || !el.naturalWidth || el.naturalWidth <= 2) && lazyAttrs(el).length > 0;
     };
-    const junk = (el) => /logo|icon|ico_|btn|button|sprite|avatar|profile|emoji|emoticon|banner_s|spacer|blank|pixel|loading|spinner/i.test((el.className && el.className.baseVal == null ? el.className : "") + " " + (el.id || "") + " " + (el.getAttribute("src") || "")) ||
+    const junk = (el) => /logo|icon|ico_|btn|button|sprite|avatar|profile|emoji|emoticon|banner_s|spacer|pixel|spinner/i.test((el.className && el.className.baseVal == null ? el.className : "") + " " + (el.id || "") + " " + (lazyAttrs(el).length ? "" : (el.getAttribute("src") || ""))) ||
       !!el.closest("header, nav, footer, aside, [role=banner], [role=navigation], [role=contentinfo], .header, .footer, .gnb, .lnb, .snb, #hd, #ft, #aside, .sidebar, .widget, .ad, .ads, [class*=advert], [id*=banner], [class*=banner]");
     // the part of the page that holds the content: the candidate box with the most big pictures
-    const SEL = "article, main, [role=main], #bo_v_con, #bo_v, .view_content, .view-content, .board_view, .bbs_view, .entry-content, .post-content, .article-content, .article_body, .article-body, .post_body, .post-body, .content_view, .contents, #content, .content, #container";
+    const SEL = "article, main, [role=main], .article_view, .news_view, #harmonyContainer, #mArticle, [itemprop=articleBody], #articleBody, #article_body, #articleBodyContents, #article-view-content-div, #newsEndContents, .news_end, .article_txt, .article-txt, .view_cont, #news_body_area, .story-news, #bo_v_con, #bo_v, .view_content, .view-content, .board_view, .bbs_view, .entry-content, .post-content, .article-content, .article_body, .article-body, .post_body, .post-body, .content_view, .contents, #content, .content, #container";
     let best = null, bestN = 0;
     for (const d of docs) for (const box of d.querySelectorAll(SEL)) {
       const n = [...box.querySelectorAll("img, video")].filter((e) => e.tagName === "VIDEO" || bigEnough(e)).length;
       if (n > bestN || (n === bestN && best && best.contains(box) && n > 0)) { best = box; bestN = n; }
     }
     const roots = best ? [best] : docs.map((d) => d.body);
+    for (const r of roots) await preloadLazy(r);
     log("web root", best ? (best.id || best.className || best.tagName) : "body", "pictures", bestN);
     const out = [], seen = new Set();
-    for (const root of roots) for (const el of root.querySelectorAll("img, video, a[href]")) {
+    // players from other sites (kakaoTV, embedded players …); YouTube is never downloaded
+    let frameVids = [];
+    if (gmx && [...document.querySelectorAll("iframe")].some((f) => !/youtube|youtu\.be|google/.test(f.src || ""))) {
+      frameVids = await askFrames(1500);
+      log("frame videos", frameVids.length);
+      if (!frameVids.length && [...document.querySelectorAll("iframe")].some((f) => /kakao|daum|tv\.naver|vimeo|dailymotion|player/i.test(f.src || ""))) post_hint = "동영상은 한 번 재생(▶)한 뒤 다시 ⬇를 누르면 함께 받아요";
+    }
+    const inside = (w, frame) => { try { for (let x = w; x && x !== x.parent; x = x.parent) if (x === frame) return true; return w === frame; } catch (e) { return false; } };
+    const addFrameVids = (frame) => {
+      for (const v of frameVids) if (!v.used && (!frame || inside(v.win, frame))) { v.used = true; const k = keyOf(v.video); if (!seen.has(k)) { seen.add(k); out.push({ img: v.poster || null, video: v.video }); } }
+    };
+    for (const root of roots) for (const el of root.querySelectorAll("img, video, a[href], iframe")) {
       if (panel.contains(el)) continue;
+      if (el.tagName === "IFRAME") { addFrameVids(el.contentWindow); continue; }
       if (el.tagName === "A") {   // a link straight to a video file
         const href = el.getAttribute("href") || "";
         if (/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(href)) { try { const u = new URL(href, location.href).href; if (!seen.has(keyOf(u))) { seen.add(keyOf(u)); out.push({ img: null, video: u }); } } catch (e) {} }
@@ -646,19 +696,21 @@ async function igcRun() {
       }
       if (!bigEnough(el) || junk(el)) continue;
       const alts = webAlts(el); if (!alts.length) continue;
-      const k = keyOf(alts[alts.length - 1]); if (seen.has(k)) continue; seen.add(k);
+      // the same picture twice (e.g. thumbnail + original link) is kept once; image-proxy addresses differ only in their query, so the whole address counts
+      const k = alts[0].split("#")[0]; if (seen.has(k)) continue; seen.add(k);
       const show = el.currentSrc || alts[alts.length - 1];
       out.push({ img: show, alts, video: null });
     }
+    addFrameVids(null);   // videos from frames outside the content area go last
     const h1 = (best && best.querySelector("h1, h2, .title, .subject, #bo_v_title")) || document.querySelector("h1");
     const name = location.hostname.replace(/^www\./, "").replace(/[^\w.-]/g, "");
     const stamp = (location.pathname + location.search).match(/\d{2,}/g);
     return { user: name, code: stamp ? stamp.slice(-2).join("_") : null, title: (h1 && h1.textContent.trim().replace(/\s+/g, " ").slice(0, 40)) || document.title.slice(0, 40) || name, items: out };
   }
 
-  let post = null, how = "";
+  let post = null, how = "", post_hint = "";
   if (site === "web") {
-    try { post = fromWeb(); how = gmx ? "원본 크기" : "북마크 방식"; } catch (e) { log("web fail", e); post = null; }
+    try { post = await fromWeb(); how = (gmx ? "원본 크기" : "북마크 방식") + (post_hint ? " · " + post_hint : ""); } catch (e) { log("web fail", e); post = null; }
     if (post && post.code) code = post.code;
   } else if (site === "fb") {
     try { post = await fromFacebook(); how = post.partial ? "보이는 사진만 (+" + post.partial + "장은 못 찾음)" : "원본 크기"; } catch (e) { log("fb fail", e); post = null; }
@@ -1002,6 +1054,19 @@ async function igcRun() {
   });
 }
 
+  // inside a frame (an embedded video player): no button; just tell the page which video files this player has
+  if (window.top !== window) {
+    window.addEventListener("message", (e) => {
+      const d = e.data; if (!d || d.__igc !== "ask") return;
+      if (/(^|\.)(youtube\.com|youtube-nocookie\.com|googlevideo\.com)$/.test(location.hostname)) return;
+      const list = [], norm = (u) => { try { const x = new URL(u, location.href); x.searchParams.delete("bytestart"); x.searchParams.delete("byteend"); return x.href; } catch (er) { return null; } };
+      const add = (u, poster) => { const n = norm(u); if (n && !list.some((x) => x.video === n)) list.push({ video: n, poster: poster || null }); };
+      for (const v of document.querySelectorAll("video")) { const u = v.currentSrc || v.src || (v.querySelector("source") || {}).src || ""; if (/^https?:/.test(u) && !/\.(m3u8|mpd)(\?|$)/.test(u)) add(u, v.poster); }
+      try { for (const en of performance.getEntriesByType("resource")) if (/\.mp4(\?|$)/i.test(en.name)) add(en.name, null); } catch (er) {}
+      try { e.source.postMessage({ __igc: "videos", id: d.id, list }, "*"); } catch (er) {}
+    });
+    return;
+  }
   // a floating save button that is always there on Instagram
   function addButton() {
     if (document.getElementById("__igcBtn") || !document.body) return;
@@ -1025,7 +1090,8 @@ async function igcRun() {
       const now = Date.now(); if (now - lastCheck < 3000) return lastAnswer; lastCheck = now;
       let n = 0;
       for (const im of document.images) { if ((im.naturalWidth >= 300 && im.naturalHeight >= 200) || (im.width >= 300 && im.height >= 200)) { if (++n >= 2) break; } }
-      return (lastAnswer = n >= 2 || !!document.querySelector("video"));
+      if (n < 2) n += Math.min(2, document.querySelectorAll("img[data-src], img[data-org-src], img[data-original], img[data-lazy-src], img[data-lazy], img[data-echo]").length);
+      return (lastAnswer = n >= 2 || !!document.querySelector("video, iframe[src*='player'], iframe[src*='embed'], iframe[src*='kakao'], iframe[src*='tv.naver']"));
     }
     if (document.querySelector(NAVER_POST)) return true;
     for (const f of document.querySelectorAll("iframe#mainFrame, iframe#cafe_main, iframe[name=mainFrame], iframe[name=cafe_main]")) {
