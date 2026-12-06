@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         강의 캡처 연결 (정리 노트 자동 전달)
 // @namespace    https://prepeit.github.io/itpe3minutes/
-// @version      1.25.0
+// @version      1.26.0
 // @description  강의 화면 캡처가 만든 정리자료와 LiveWiki 대본을 영상 정리 노트 페이지로 자동으로 넘깁니다.
 // @match        https://prepeit.github.io/itpe3minutes/lecture-capture.html*
 // @match        https://livewiki.com/*

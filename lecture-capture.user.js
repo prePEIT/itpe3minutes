@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         강의 화면 캡처 (유튜브)
 // @namespace    https://prepeit.github.io/itpe3minutes/
-// @version      1.25.0
+// @version      1.26.0
 // @description  유튜브 강의를 빠르게 재생하며 화면이 바뀐 장면만 사진으로 모아 ZIP으로 저장합니다. 영상 파일은 받지 않습니다.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -42,7 +42,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   if (window.__lectureCaptureLoaded) return;
   window.__lectureCaptureLoaded = true;
   // marks for the work page's own "is the panel there?" check: which version started, and whether it got as far as picking its role
-  try { document.documentElement.setAttribute("data-lc-cap", "1.25.0"); document.documentElement.setAttribute("data-lc-stage", "setup"); } catch (e) {}
+  try { document.documentElement.setAttribute("data-lc-cap", "1.26.0"); document.documentElement.setAttribute("data-lc-stage", "setup"); } catch (e) {}
 
   var HOST_ORIGIN = "https://prepeit.github.io";
   var HOST_URL = HOST_ORIGIN + "/itpe3minutes/lecture-capture.html";
@@ -64,6 +64,13 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     var blockOf = new Uint16Array(SIG_W * h);
     for (var y = 0; y < h; y++) for (var x = 0; x < SIG_W; x++) blockOf[y * SIG_W + x] = ((y / BS) | 0) * bx + ((x / BS) | 0);
     return { w: SIG_W, h: h, n: SIG_W * h, bx: bx, by: by, nb: bx * by, blockOf: blockOf };
+  }
+  // C1: how sharp a picture is: the mean squared Laplacian of the small grey picture (blur from a slide sliding in, a
+  // half-finished fade or a compression smear lowers it)
+  function sharpOf(g, w) {
+    if (!g || !w) return 0; var h = (g.length / w) | 0, sum = 0, n = 0;
+    for (var y = 1; y < h - 1; y += 2) for (var x = 1, r = y * w; x < w - 1; x += 2) { var c = g[r + x], l = 4 * c - g[r + x - 1] - g[r + x + 1] - g[r + x - w] - g[r + x + w]; sum += l * l; n++; }
+    return n ? sum / n : 0;
   }
   function readSig(ctx, G, v, sr) {
     if (sr) ctx.drawImage(v, sr[0], sr[1], sr[2], sr[3], 0, 0, G.w, G.h); else ctx.drawImage(v, 0, 0, G.w, G.h);
@@ -270,7 +277,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // (1.24.3) at 720p the players that look for the changes take the photos right away: one pass instead of two (much faster)
   var DIGEST_SET = { every: 3, quality: "hd720", dedup: true, subs: true, ignoreCaptions: false, fastShot: true };
   var userSet = null;
-  function digestSet() { var q = prefs.digestQ === "hd1080" ? "hd1080" : "hd720", e = [1, 2, 3].indexOf(Number(prefs.digestEvery)) >= 0 ? Number(prefs.digestEvery) : 3; return Object.assign({}, DIGEST_SET, { every: e, quality: q }); }
+  function digestSet() { var q = prefs.digestQ === "hd1080" ? "hd1080" : "hd720", e = [1, 2, 3].indexOf(Number(prefs.digestEvery)) >= 0 ? Number(prefs.digestEvery) : 3; if (prefs.digestEvery == null) prefs.digestEvery = "auto"; return Object.assign({}, DIGEST_SET, { every: e, quality: q }); }
   function enterMode() { if (prefs.mode === "digest" && !userSet) { var ds = digestSet(); userSet = {}; Object.keys(ds).forEach(function (k) { userSet[k] = prefs[k]; }); Object.assign(prefs, ds); } }
   function leaveMode() { if (userSet) { Object.assign(prefs, userSet); userSet = null; } }
   function savePrefs() { save(PKEY, Object.assign({}, prefs, userSet || {})); }
@@ -548,7 +555,13 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         return;
       }
       var last = kept.length ? kept[kept.length - 1] : null;
-      if (last && !isNewScene(analyzeX(last.sig, sig, G, mask, pctx), minPx, pctx)) { C.pending = null; return; }
+      if (last && !isNewScene(analyzeX(last.sig, sig, G, mask, pctx), minPx, pctx)) {
+        C.pending = null;
+        // C1: the same screen, a moment later and clearly sharper (the first photo caught it still settling): take that one
+        var sc1 = last.scene;
+        if (!C.noSnap && sc1 && !sig.blank && t - sc1.ts < 4 && t - (sc1.reshotAt || 0) >= 0.5) { var sh = sharpOf(sig.g, G.w); if (sh > (sc1.sh || 0) * 1.12 + 2) { sc1.blobP = snap(); sc1.sh = sh; sc1.ts = t; sc1.reshotAt = t; } }
+        return;
+      }
       // a new screen counts once it holds still for two looks in a row (the second look comes 0.25 s after the first);
       // while it keeps changing (scrolling, an animation) it is followed, and photographed after 5 s at the latest
       if (!C.pending) { C.pending = { sig: sig, t: t, n: 0, at: t }; return; }
@@ -566,9 +579,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (sig.blank) return;
       blobP = blobP || snap();
       if (doMerge && last && isAdditive(analyzeX(last.sig, sig, G, mask, pctx), pctx)) {
-        last.scene.blobP = blobP; last.scene.sig = sig; last.scene.ts = ts; last.sig = sig;
+        // C5: the slide built up step by step: the full one is kept, the earlier steps go along with it (at most 4)
+        var stp = last.scene.steps = last.scene.steps || []; stp.push({ ts: last.scene.ts, blobP: last.scene.blobP, sig: last.scene.sig }); if (stp.length > 4) stp.shift();
+        last.scene.blobP = blobP; last.scene.sig = sig; last.scene.ts = ts; last.sig = sig; last.scene.sh = sharpOf(sig.g, G.w);
       } else {
-        var sc = { t: t0, ts: ts, sig: sig, blobP: blobP };
+        var sc = { t: t0, ts: ts, sig: sig, blobP: blobP, sh: sharpOf(sig.g, G.w) };
         C.scenes.push(sc); kept.push({ sig: sig, scene: sc }); if (kept.length > 12) kept.shift();
       }
     }
@@ -742,6 +757,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   // all parts' scenes in time order, repeats across part borders removed
+  // C5: when a fuller picture replaces one, the one replaced (and its own steps) become steps of the slide
+  function addSteps(o, sc) { var st = (o.steps || []).concat([{ ts: o.ts, sig: o.sig, blobP: o.blobP }], sc.steps || []); o.steps = st.slice(-4); }
   function finalPass(G, parts) {
     if (prefs.dedup === false) {
       var every = [], lastT = -1e9;
@@ -775,14 +792,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (sc.border && last) {
         // same moment seen twice: keep the fuller picture if something was added, otherwise drop the repeat
         var rb = analyzeX(last.sig, sc.sig, G, maskOf(last, sc), pctx);
-        if (prefs.merge && isAdditive(rb, pctx)) { last.out.blobP = sc.blobP; last.out.ts = sc.ts; last.out.sig = sc.sig; last.sig = sc.sig; last.pi = sc.pi; return; }
+        if (prefs.merge && isAdditive(rb, pctx)) { addSteps(last.out, sc); last.out.blobP = sc.blobP; last.out.ts = sc.ts; last.out.sig = sc.sig; last.sig = sc.sig; last.pi = sc.pi; return; }
         if (!isNewScene(rb, minPx * 1.5, pctx)) return;
       }
       for (var i = kept.length - 1; i >= 0 && i >= kept.length - 12; i--) {
         if (!isNewScene(analyzeX(kept[i].sig, sc.sig, G, maskOf(kept[i], sc), pctx), minPx, pctx)) return;
       }
-      if (prefs.merge && last && isAdditive(analyzeX(last.sig, sc.sig, G, maskOf(last, sc), pctx), pctx)) { last.out.blobP = sc.blobP; last.out.ts = sc.ts; last.out.sig = sc.sig; last.sig = sc.sig; last.pi = sc.pi; return; }
-      var o = { t: sc.t, ts: sc.ts, sig: sc.sig, blobP: sc.blobP };
+      if (prefs.merge && last && isAdditive(analyzeX(last.sig, sc.sig, G, maskOf(last, sc), pctx), pctx)) { addSteps(last.out, sc); last.out.blobP = sc.blobP; last.out.ts = sc.ts; last.out.sig = sc.sig; last.sig = sc.sig; last.pi = sc.pi; return; }
+      var o = { t: sc.t, ts: sc.ts, sig: sc.sig, blobP: sc.blobP, steps: (sc.steps || []).slice(-4) };
       out.push(o); kept.push({ sig: sc.sig, out: o, pi: sc.pi }); if (kept.length > 12) kept.shift();
     });
     return out;
@@ -1310,15 +1327,20 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
   async function pdfWithWords(pics, segs, say) {
     var pages = [], c = document.createElement("canvas"), x = c.getContext("2d"), FONT = "'Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR','Noto Sans CJK KR',sans-serif";
-    async function page(W, H, bmp, head, lines, fs, lh, pad) {
-      var textH = lines.length ? pad * 2 + lines.length * lh : 0, hh = Math.round(lh * 1.1);
-      c.width = W; c.height = H + hh + textH;
+    async function page(W, H, bmp, head, lines, fs, lh, pad, thumbs) {
+      thumbs = thumbs || [];
+      var textH = lines.length ? pad * 2 + lines.length * lh : 0, hh = Math.round(lh * 1.1), tw = Math.floor((W - pad * 2 - pad * 3) / 4), th = thumbs.length ? Math.round(tw * H / Math.max(1, W)) + pad + lh : 0;
+      c.width = W; c.height = H + hh + th + textH;
       x.fillStyle = "#ffffff"; x.fillRect(0, 0, c.width, c.height);
       if (bmp) x.drawImage(bmp, 0, 0);
       x.fillStyle = "#eef1f5"; x.fillRect(0, H, W, hh);
       x.fillStyle = "#5a6475"; x.font = Math.round(fs * 0.8) + "px " + FONT; x.textBaseline = "middle"; x.fillText(head, pad, H + hh / 2);
+      if (thumbs.length) {
+        x.fillStyle = "#5a6475"; x.font = Math.round(fs * 0.7) + "px " + FONT; x.textBaseline = "middle"; x.fillText("이 장표가 나타난 순서 (단계 " + thumbs.length + " → 위 완성본)", pad, H + hh + lh * 0.6);
+        thumbs.forEach(function (tb, k) { var tx = pad + k * (tw + pad), ty = H + hh + lh; try { x.drawImage(tb, tx, ty, tw, Math.round(tw * H / Math.max(1, W))); } catch (e) {} x.strokeStyle = "#c5ccd6"; x.strokeRect(tx, ty, tw, Math.round(tw * H / Math.max(1, W))); });
+      }
       x.fillStyle = "#16202c"; x.font = fs + "px " + FONT; x.textBaseline = "alphabetic";
-      lines.forEach(function (l, k) { x.fillText(l, pad, H + hh + pad + (k + 1) * lh - Math.round(lh * 0.3)); });
+      lines.forEach(function (l, k) { x.fillText(l, pad, H + hh + th + pad + (k + 1) * lh - Math.round(lh * 0.3)); });
       var jb = await new Promise(function (r) { c.toBlob(r, "image/jpeg", 0.85); });
       pages.push({ data: jb, size: jb.size, w: c.width, h: c.height, comps: 3, label: "" });
     }
@@ -1343,11 +1365,48 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       var lines = []; paras.forEach(function (p) { wrapText(x, p.text, W - pad * 2).forEach(function (w) { lines.push(w); }); });
       // a slide that stayed up a long time: its words go on as extra pages (nothing cut off)
       var PER = 90;
-      await page(W, H, bmp, e.label || "", lines.slice(0, PER), fs, lh, pad); try { bmp.close(); } catch (er) {}
+      var thumbs = []; for (var ti = 0; ti < (e.steps || []).length && ti < 4; ti++) { try { thumbs.push(await createImageBitmap(e.steps[ti].data)); } catch (er) {} }
+      await page(W, H, bmp, e.label || "", lines.slice(0, PER), fs, lh, pad, thumbs); try { bmp.close(); } catch (er) {} thumbs.forEach(function (tb) { try { tb.close(); } catch (er) {} });
       for (var k2 = PER, n = 2; k2 < lines.length; k2 += PER * 2, n++) await page(W, 0, null, (e.label || "") + "  · 이어서 (" + n + ")", lines.slice(k2, k2 + PER * 2), fs, lh, pad);
       if (i % 5 === 4 || i === pics.length - 1) { say("PDF 만드는 중… " + (i + 1) + " / " + pics.length + "쪽 (대본 함께)"); await yieldNow(); }
     }
     return pdfStore(pages);
+  }
+  // C4 (1.26): where the presenter camera sits: blocks most pieces learned as always moving, forming a box on an edge
+  function findCam(parts, G) {
+    var nb = G.nb, votes = new Uint16Array(nb), n = 0;
+    parts.forEach(function (pt) { if (!pt.mask) return; n++; for (var b = 0; b < nb; b++) if (pt.mask[b]) votes[b]++; });
+    if (n < 1) return null;
+    var on = new Uint8Array(nb); for (var b = 0; b < nb; b++) on[b] = votes[b] * 2 >= n && votes[b] > 0 ? 1 : 0;
+    var seen = new Uint8Array(nb), best = null;
+    for (var b0 = 0; b0 < nb; b0++) {
+      if (!on[b0] || seen[b0]) continue;
+      var st = [b0], x0 = 1e9, x1 = -1, y0 = 1e9, y1 = -1, cnt = 0; seen[b0] = 1;
+      while (st.length) { var c = st.pop(), cx = c % G.bx, cy = (c / G.bx) | 0; cnt++; if (cx < x0) x0 = cx; if (cx > x1) x1 = cx; if (cy < y0) y0 = cy; if (cy > y1) y1 = cy;
+        [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(function (d) { var nx = cx + d[0], ny = cy + d[1], k = ny * G.bx + nx; if (nx >= 0 && ny >= 0 && nx < G.bx && ny < G.by && on[k] && !seen[k]) { seen[k] = 1; st.push(k); } }); }
+      var bw = x1 - x0 + 1, bh = y1 - y0 + 1, area = bw * bh / nb, fill = cnt / (bw * bh);
+      var edge = x0 <= 1 || y0 <= 1 || x1 >= G.bx - 2 || y1 >= G.by - 2;
+      // a camera is a box in a corner or along an edge, not a caption strip across the bottom
+      if (!edge || area < 0.01 || area > 0.25 || fill < 0.45 || bw > G.bx * 0.5) continue;
+      if (!best || cnt > best.cnt) best = { cnt: cnt, x0: x0, y0: y0, x1: x1, y1: y1 };
+    }
+    if (!best) return null;
+    var bs = G.w / G.bx, bsy = G.h / G.by;
+    return { x0: Math.max(0, (best.x0 - 0.5) * bs / G.w), y0: Math.max(0, (best.y0 - 0.5) * bsy / G.h), x1: Math.min(1, (best.x1 + 1.5) * bs / G.w), y1: Math.min(1, (best.y1 + 1.5) * bsy / G.h) };
+  }
+  // the camera box painted over in the colour around it
+  async function maskJpeg(b, box) {
+    try {
+      var bmp = await createImageBitmap(b), W = bmp.width, H = bmp.height, c = document.createElement("canvas"); c.width = W; c.height = H;
+      var x = c.getContext("2d"); x.drawImage(bmp, 0, 0); try { bmp.close(); } catch (e) {}
+      var rx = Math.round(box.x0 * W), ry = Math.round(box.y0 * H), rw = Math.round((box.x1 - box.x0) * W), rh = Math.round((box.y1 - box.y0) * H);
+      var px = [], sx = rx > 4 ? rx - 3 : rx + rw + 2, sy = ry > 4 ? ry - 3 : ry + rh + 2;
+      [[sx, ry + rh / 2], [rx + rw / 2, sy], [sx, ry + 2], [rx + 2, sy]].forEach(function (q) { try { var d = x.getImageData(Math.max(0, Math.min(W - 1, q[0] | 0)), Math.max(0, Math.min(H - 1, q[1] | 0)), 1, 1).data; px.push(d); } catch (e) {} });
+      var m = px.length ? [0, 1, 2].map(function (i) { return Math.round(px.reduce(function (a, d) { return a + d[i]; }, 0) / px.length); }) : [255, 255, 255];
+      x.fillStyle = "rgb(" + m.join(",") + ")"; x.fillRect(rx, ry, rw, rh);
+      var o = await new Promise(function (r) { c.toBlob(r, "image/jpeg", 0.92); });
+      return o || b;
+    } catch (e) { return b; }
   }
   // C3: the slide alone. Edges that are one flat colour in every photo - black bars, a frame, an empty margin -
   // are cut off; what is left must still be most of the picture, otherwise nothing is cut.
@@ -1406,11 +1465,20 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       var b = await scenes[i].blobP;
       if (!b) continue;
       if (!(b instanceof Blob)) { try { b = new Blob([b], { type: "image/jpeg" }); } catch (e) { continue; } }
+      if (more.cam) b = await maskJpeg(b, more.cam);
       if (more.crop) b = await cropJpeg(b, more.crop);
       var fname = String(i + 1).padStart(4, "0") + "_" + fmt(scenes[i].t) + ".jpg", en = await entryOf(fname, b);
       en.label = String(i + 1) + " / " + total + "   " + fmt(scenes[i].t); en.t = scenes[i].t;
-      full.push(en); photoList.push({ file: fname, t: Math.round(scenes[i].t * 10) / 10 }); if (extra) extra.photos = photoList;
+      var pl = { file: fname, t: Math.round(scenes[i].t * 10) / 10 };
+      full.push(en); photoList.push(pl); if (extra) extra.photos = photoList;
       if (lite) { var lb0 = await lighter(b); if (lb0 === b) lite.push(en); else { liteSame = false; lite.push(await entryOf(fname, lb0)); } }
+      var stl = scenes[i].steps || [];
+      for (var sk = 0; sk < stl.length; sk++) {
+        var sbb = await stl[sk].blobP; if (!sbb) continue; if (!(sbb instanceof Blob)) { try { sbb = new Blob([sbb], { type: "image/jpeg" }); } catch (e) { continue; } }
+        if (more.cam) sbb = await maskJpeg(sbb, more.cam); if (more.crop) sbb = await cropJpeg(sbb, more.crop);
+        var sn = "steps/" + fname.replace(/\.jpg$/, "") + "_단계" + (sk + 1) + ".jpg", se = await entryOf(sn, sbb); se.step = true;
+        full.push(se); if (lite) lite.push(se); (en.steps = en.steps || []).push(se); (pl.steps = pl.steps || []).push(sn);
+      }
       if (i % 10 === 9 || i === total - 1) { say("ZIP 만드는 중… 사진 " + (i + 1) + " / " + total + "장"); await yieldNow(); }
     }
     // for writing it up later (the 'video digest' page or a chat with Claude): the words and where each photo sits in time
@@ -1448,7 +1516,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // the corrected PDF is made on the note page; here only when that could not be arranged (then with the captions as they are)
     if (fmtSave !== "zip" && !fixHanded) {
       say("PDF 만드는 중…");
-      var pdf = null, pics = full.filter(function (e) { return e.w; });
+      var pdf = null, pics = full.filter(function (e) { return e.w && !e.step; });
       try { pdf = more.segs && more.segs.length && pdfWords() ? await pdfWithWords(pics, more.segs, say) : pdfStore(pics); } catch (e) { try { pdf = pdfStore(pics); } catch (e2) {} }
       if (pdf) {
         // A phone shows one "download this file?" sheet at a time: a second download started while the first sheet is up
@@ -1542,9 +1610,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         h("label", { class: "c capOnly" }, [h("input", { type: "checkbox", id: "fastShot" }), h("span", { text: "빠르게 찍기: 화질 720p 이하일 때 장면을 찾으면서 바로 찍어요(사진 찍는 단계가 없어져요. 폰에서 더 빠른지 비교해 보세요)" })]),
         h("div", { class: "r" }, [h("label", {}, ["사진 저장 형식", h("select", { id: "saveAs" }, [opt("zip", "ZIP (사진 파일 묶음)"), opt("pdf", "PDF (한 파일로 넘겨 보기)"), opt("both", "ZIP + PDF 둘 다")])])]),
         h("div", { class: "r", id: "pdfWordsRow" }, [h("label", {}, ["PDF 내용", h("select", { id: "pdfWords" }, [opt("fix", "사진 + 그 장면에서 한 말 · 오타 교정(정리 노트에서, 추천)"), opt("raw", "사진 + 자막 원문 그대로(바로 받기)"), opt("0", "캡처 사진만")])])]),
+        h("label", { class: "c" }, [h("input", { type: "checkbox", id: "hideCam" }), h("span", { text: "발표자 얼굴(웹캠) 가리기 (화면 구석에 계속 움직이는 영역을 찾아 사진·PDF에서 지워요)" })]),
         h("label", { class: "c" }, [h("input", { type: "checkbox", id: "crop" }), h("span", { text: "슬라이드 부분만 남기기 (모든 사진에 공통인 검은 띠·테두리·빈 여백을 잘라내요)" })]),
         h("div", { class: "r digOnly" }, [
-          h("label", {}, ["장면 확인 간격", h("select", { id: "digestEvery" }, [opt("3", "3초 (빠름, 기본)"), opt("2", "2초 (빨리 넘기는 강의)"), opt("1", "1초 (장표 하나도 안 놓치게, 느림)")])]),
+          h("label", {}, ["장면 확인 간격", h("select", { id: "digestEvery" }, [opt("auto", "자동 (처음 2분을 1초로 보고 정함, 추천)"), opt("3", "3초 (빠름)"), opt("2", "2초 (빨리 넘기는 강의)"), opt("1", "1초 (장표 하나도 안 놓치게, 느림)")])]),
           h("label", {}, ["사진 화질", h("select", { id: "digestQ" }, [opt("hd720", "720p (기본, 빠름)"), opt("hd1080", "1080p (슬라이드 글씨가 작은 강의)")])])
         ]),
         h("label", { class: "c digOnly" }, [h("input", { type: "checkbox", id: "skipSeen" }), h("span", { text: "이미 정리한 영상은 빼기 (정리 노트에 있는 영상)" })]),
@@ -1560,8 +1629,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     (function mount() { if (!host.isConnected && document.body) document.body.appendChild(host); setTimeout(mount, 2000); })();
     $("workers").value = String(prefs.workers); $("quality").value = prefs.quality; $("sens").value = String(prefs.minPx);
     $("moving").checked = !!prefs.ignoreMoving; $("merge").checked = !!prefs.merge; $("caps").checked = prefs.ignoreCaptions === false;
-    $("every").value = String(prefs.every || 1); $("dedup").checked = prefs.dedup !== false; $("subs").checked = prefs.subs !== false; $("keepZip").checked = keepZipOn(); $("digestEvery").value = String([1, 2, 3].indexOf(Number(prefs.digestEvery)) >= 0 ? prefs.digestEvery : 3); $("digestQ").value = prefs.digestQ === "hd1080" ? "hd1080" : "hd720"; $("skipSeen").checked = prefs.skipSeen !== false;
-    $("fastShot").checked = !!prefs.fastShot; $("saveAs").value = saveFormat(); $("crop").checked = !!prefs.crop; $("pdfWords").value = prefs.pdfWords === false || prefs.pdfWords === "0" ? "0" : prefs.pdfWords === "raw" ? "raw" : "fix"; $("pdfWordsRow").style.display = saveFormat() === "zip" ? "none" : "";
+    $("every").value = String(prefs.every || 1); $("dedup").checked = prefs.dedup !== false; $("subs").checked = prefs.subs !== false; $("keepZip").checked = keepZipOn(); $("digestEvery").value = prefs.digestEvery === "auto" || prefs.digestEvery == null ? "auto" : String([1, 2, 3].indexOf(Number(prefs.digestEvery)) >= 0 ? prefs.digestEvery : 3); $("digestQ").value = prefs.digestQ === "hd1080" ? "hd1080" : "hd720"; $("skipSeen").checked = prefs.skipSeen !== false;
+    $("fastShot").checked = !!prefs.fastShot; $("saveAs").value = saveFormat(); $("crop").checked = !!prefs.crop; $("hideCam").checked = prefs.hideCam !== false; $("pdfWords").value = prefs.pdfWords === false || prefs.pdfWords === "0" ? "0" : prefs.pdfWords === "raw" ? "raw" : "fix"; $("pdfWordsRow").style.display = saveFormat() === "zip" ? "none" : "";
     function applyMode() {
       var dig = prefs.mode === "digest";
       $("modeCap").checked = !dig; $("modeDig").checked = dig; $("digNote").style.display = dig ? "" : "none";
@@ -1575,14 +1644,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     function setOpen(o) { prefs.open = o; $("bd").style.display = o ? "" : "none"; $("fold").textContent = o ? "▾" : "▸"; savePrefs(); }
     setOpen(prefs.open !== false);
     $("hd").addEventListener("click", function () { setOpen(!prefs.open); });
-    ["workers", "quality", "sens", "moving", "caps", "merge", "every", "dedup", "subs", "keepZip", "digestEvery", "digestQ", "skipSeen", "fastShot", "saveAs", "crop", "pdfWords"].forEach(function (id) {
+    ["workers", "quality", "sens", "moving", "caps", "merge", "every", "dedup", "subs", "keepZip", "digestEvery", "digestQ", "skipSeen", "fastShot", "saveAs", "crop", "hideCam", "pdfWords"].forEach(function (id) {
       $(id).addEventListener("change", function () { readPrefs(); savePrefs(); });
     });
     function readPrefs() {
       prefs.workers = Number($("workers").value); prefs.quality = $("quality").value; prefs.minPx = Number($("sens").value);
       prefs.ignoreMoving = $("moving").checked; prefs.merge = $("merge").checked; prefs.ignoreCaptions = !$("caps").checked;
-      prefs.every = fixEvery($("every").value); prefs.dedup = $("dedup").checked; prefs.subs = $("subs").checked; prefs.keepZip = $("keepZip").checked; prefs.digestEvery = Number($("digestEvery").value) || 3; prefs.digestQ = $("digestQ").value; prefs.skipSeen = $("skipSeen").checked;
-      prefs.fastShot = $("fastShot").checked; prefs.saveAs = $("saveAs").value; prefs.crop = $("crop").checked; prefs.pdfWords = $("pdfWords").value === "0" ? false : $("pdfWords").value;
+      prefs.every = fixEvery($("every").value); prefs.dedup = $("dedup").checked; prefs.subs = $("subs").checked; prefs.keepZip = $("keepZip").checked; prefs.digestEvery = $("digestEvery").value === "auto" ? "auto" : Number($("digestEvery").value) || 3; prefs.digestQ = $("digestQ").value; prefs.skipSeen = $("skipSeen").checked;
+      prefs.fastShot = $("fastShot").checked; prefs.saveAs = $("saveAs").value; prefs.crop = $("crop").checked; prefs.hideCam = $("hideCam").checked; prefs.pdfWords = $("pdfWords").value === "0" ? false : $("pdfWords").value;
       $("pdfWordsRow").style.display = prefs.saveAs === "zip" ? "none" : "";
     }
     return {
@@ -1605,13 +1674,13 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       applyPrefs: function () {
         $("workers").value = String(prefs.workers); $("quality").value = prefs.quality; $("sens").value = String(prefs.minPx);
         $("moving").checked = !!prefs.ignoreMoving; $("merge").checked = !!prefs.merge; $("caps").checked = prefs.ignoreCaptions === false;
-        $("every").value = String(prefs.every || 1); $("dedup").checked = prefs.dedup !== false; $("subs").checked = prefs.subs !== false; $("keepZip").checked = keepZipOn(); $("digestEvery").value = String([1, 2, 3].indexOf(Number(prefs.digestEvery)) >= 0 ? prefs.digestEvery : 3); $("digestQ").value = prefs.digestQ === "hd1080" ? "hd1080" : "hd720"; $("skipSeen").checked = prefs.skipSeen !== false;
-        $("fastShot").checked = !!prefs.fastShot; $("saveAs").value = saveFormat(); $("crop").checked = !!prefs.crop; $("pdfWords").value = prefs.pdfWords === false || prefs.pdfWords === "0" ? "0" : prefs.pdfWords === "raw" ? "raw" : "fix"; $("pdfWordsRow").style.display = saveFormat() === "zip" ? "none" : "";
+        $("every").value = String(prefs.every || 1); $("dedup").checked = prefs.dedup !== false; $("subs").checked = prefs.subs !== false; $("keepZip").checked = keepZipOn(); $("digestEvery").value = prefs.digestEvery === "auto" || prefs.digestEvery == null ? "auto" : String([1, 2, 3].indexOf(Number(prefs.digestEvery)) >= 0 ? prefs.digestEvery : 3); $("digestQ").value = prefs.digestQ === "hd1080" ? "hd1080" : "hd720"; $("skipSeen").checked = prefs.skipSeen !== false;
+        $("fastShot").checked = !!prefs.fastShot; $("saveAs").value = saveFormat(); $("crop").checked = !!prefs.crop; $("hideCam").checked = prefs.hideCam !== false; $("pdfWords").value = prefs.pdfWords === false || prefs.pdfWords === "0" ? "0" : prefs.pdfWords === "raw" ? "raw" : "fix"; $("pdfWordsRow").style.display = saveFormat() === "zip" ? "none" : "";
         applyMode();
       }
     };
   }
-  function pickPrefs() { return { workers: prefs.workers, quality: prefs.quality, minPx: prefs.minPx, ignoreMoving: prefs.ignoreMoving, ignoreCaptions: prefs.ignoreCaptions, merge: prefs.merge, every: prefs.every, dedup: prefs.dedup, subs: prefs.subs, mode: prefs.mode, keepZip: prefs.keepZip, digestEvery: prefs.digestEvery, digestQ: prefs.digestQ, skipSeen: prefs.skipSeen, fastShot: prefs.fastShot, saveAs: prefs.saveAs, crop: prefs.crop, pdfWords: prefs.pdfWords }; }
+  function pickPrefs() { return { workers: prefs.workers, quality: prefs.quality, minPx: prefs.minPx, ignoreMoving: prefs.ignoreMoving, ignoreCaptions: prefs.ignoreCaptions, merge: prefs.merge, every: prefs.every, dedup: prefs.dedup, subs: prefs.subs, mode: prefs.mode, keepZip: prefs.keepZip, digestEvery: prefs.digestEvery, digestQ: prefs.digestQ, skipSeen: prefs.skipSeen, fastShot: prefs.fastShot, saveAs: prefs.saveAs, crop: prefs.crop, hideCam: prefs.hideCam, pdfWords: prefs.pdfWords }; }
   function jobPrefs() { return Object.assign(pickPrefs(), userSet || {}); }
 
   // =====================================================================
@@ -1688,8 +1757,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       clearInterval(tick); cur = null; carry = P.carryOut || null;
       var scenes = [];
       for (var i = 0; i < C.scenes.length; i++) {
-        var s = C.scenes[i], b = await s.blobP;
-        if (b || C.noSnap) scenes.push({ t: s.t, ts: s.ts, g: s.sig.g, blank: s.sig.blank, blob: b || null });
+        var s = C.scenes[i], b = await s.blobP, steps = [];
+        for (var si = 0; si < (s.steps || []).length; si++) { var stb = await s.steps[si].blobP; steps.push({ ts: s.steps[si].ts, g: s.steps[si].sig ? s.steps[si].sig.g : null, blob: stb || null }); }
+        if (b || C.noSnap) scenes.push({ t: s.t, ts: s.ts, g: s.sig.g, blank: s.sig.blank, blob: b || null, steps: steps });
       }
       send({ type: "done", seq: seq, start: e.data.start, bad: C.bad, scenes: scenes, mask: C.mask, pos: P.pos, ptr: C.pctx.ptr, tpl: C.pctx.tpl || null, samples: C.samples, blanks: C.blanks });
       busy = false;
@@ -2117,11 +2187,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           if (d.bad) badVideo = true;
           everMoved = true; P.moved = true; P.samples = d.samples || 0; P.blanks = d.blanks || 0; P.count = 0;
           var seg = P.seg; seg.done = true; P.seg = null; P.rate = 0; P.diag = ""; P.lastEnd = seg.end;
+          if (seg.probe) { probeN += (d.scenes || []).length; probeLen += seg.end - seg.start; releaseHeld(); }
           // copy the pictures out now: once a player's frame is gone, Firefox add-ons can no longer read what it sent
           // (kept apart from the message itself, which Firefox add-ons may not change)
-          var pics = []; if (!two) for (var q = 0; q < d.scenes.length; q++) pics.push(copyPic(d.scenes[q].blob));
-          outs.push({ start: seg.start, d: d, pics: pics });
-          keepPiece(seg, d, pics);
+          var pics = [], spics = []; if (!two) for (var q = 0; q < d.scenes.length; q++) { pics.push(copyPic(d.scenes[q].blob)); spics.push((d.scenes[q].steps || []).map(function (st) { return st.blob ? copyPic(st.blob) : null; })); }
+          outs.push({ start: seg.start, d: d, pics: pics, spics: spics });
+          if (!seg.extra) keepPiece(seg, d, pics);
           if (P.drain) dismiss(P); else assign(P);
         }
       }
@@ -2146,10 +2217,18 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       function alive() { return players.filter(function (P) { return P.alive; }); }
       function working() { return players.filter(function (P) { return P.alive && !P.drain; }); }
       // when nothing is waiting, split the biggest piece still being played and give its second half to the idle player
+      // a piece's own interval: the probe (1 s), a re-check (0.5 s), or what the probe decided ('자동')
+      var autoEvery = 0, autoMode = prefs.mode === "digest" && prefs.digestEvery === "auto";
+      function releaseHeld() {
+        if (!heldSegs.length || segs.some(function (sg) { return sg.probe && !sg.done && !sg.lost; })) return;
+        var per = probeLen ? probeN * 60 / probeLen : 0; autoEvery = per >= 10 ? 1 : per >= 5 ? 2 : 3; res.autoEvery = autoEvery;
+        heldSegs.forEach(function (sg) { queue.push(sg); }); heldSegs = []; try { peak = 0; before = null; rampAt = Math.max(rampAt || 0, Date.now() + 10000); } catch (e) {} setTimeout(function () { alive().forEach(assign); }, 0);
+      }
+      function segPrefs(seg) { var pp = pickPrefs(); var e = seg.every || (autoMode && autoEvery) || 0; if (e) pp.every = e; return pp; }
       function steal() {
         var B = null, left = 0, now = Date.now();
         players.forEach(function (Q) {
-          if (!Q.alive || !Q.seg || now - Q.progAt > 6000) return;
+          if (!Q.alive || !Q.seg || Q.seg.every || now - Q.progAt > 6000) return;
           var l = Q.seg.end - Math.max(Q.pos || 0, Q.seg.start);
           if (l > left) { left = l; B = Q; }
         });
@@ -2183,7 +2262,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         if (!P.alive || P.seg || P.drain || stopReq) return;
         var seg = pick(P) || steal(); if (!seg) return;
         P.seg = seg; P.pos = seg.start; P.mt = 0; P.progAt = Date.now(); P.diag = "시작 중";
-        post(P, { type: "run", seq: seg.i, start: seg.start, end: seg.end, cont: !!P.cont, w: w, h: hgt, prefs: pickPrefs() });
+        post(P, { type: "run", seq: seg.i, start: seg.start, end: seg.end, cont: !!P.cont, w: w, h: hgt, prefs: segPrefs(seg) });
       }
       // a player that stopped moving: put its piece back for another player and take this one away
       function retire(P, notItsFault) {
@@ -2235,6 +2314,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       var gaps = [], cursor = 0;
       covered.forEach(function (c) { if (c[0] > cursor + 1) gaps.push([cursor, c[0]]); cursor = Math.max(cursor, c[1] - 1); });
       if (!covered.length) gaps.push([0, dur]); else if (dur > cursor + 1.5) gaps.push([cursor, dur]);
+      // C3 ('자동'): the first two minutes are looked at every second in four pieces at once; the rest waits for them
+      // (a few seconds) and then runs at the interval they show the video needs
+      var heldSegs = [], probeN = 0, probeLen = 0;
+      if (autoMode && !covered.length && dur > 180) { for (var pj = 0; pj < 4; pj++) segs.push({ i: segs.length, start: pj * 30, end: pj * 30 + 31, tries: 0, every: 1, probe: true }); gaps = [[120, dur]]; preDone -= 120; }
       gaps.forEach(function (gp) {
         var n = Math.max(1, Math.ceil((gp[1] - gp[0]) / pieceLen)), len = (gp[1] - gp[0]) / n;
         for (var j = 0; j < n; j++) segs.push({ i: segs.length, start: gp[0] + j * len, end: Math.min(dur, gp[0] + (j + 1) * len + 1), tries: 0 });
@@ -2243,8 +2326,26 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       preDone += dur;
       if (covered.length) ui.status(label, "전에 하던 곳부터 이어서 해요 (" + Math.round(100 * preDone / dur) + "%까지 되어 있어요)…");
       queue = segs.slice();
+      if (segs.some(function (sg) { return sg.probe; })) { heldSegs = queue.filter(function (sg) { return !sg.probe; }); queue = queue.filter(function (sg) { return sg.probe; }); }
       players.forEach(assign);
 
+      var rechecked = false;
+      var CUE = /다음\s*(장|페이지|슬라이드|화면|그림|표)|넘어가|넘기|보시면|보시는\s*것처럼|이\s*(그림|표|화면|도표|그래프)|여기\s*(보|나와)|화면\s*(을|에)|다음은|두\s*번째|세\s*번째|정리하면/;
+      async function recheckWins() {
+        var every = autoMode && autoEvery ? autoEvery : Number(prefs.every) || 1; if (every < 2) return [];
+        var tr = preSubs[id] && preSubs[id].ok ? preSubs[id] : null;
+        if (!tr && res.subsP) tr = await Promise.race([res.subsP, bsleep(5000).then(function () { return null; })]);
+        if (!tr || !tr.ok || !tr.segs) return [];
+        var times = []; outs.forEach(function (o) { o.d.scenes.forEach(function (sc) { times.push(sc.t); }); }); times.sort(function (a, b) { return a - b; });
+        var wins = [];
+        tr.segs.forEach(function (ln) {
+          if (!CUE.test(ln.text || "")) return; var T = ln.t;
+          if (times.some(function (t) { return t >= T - 1.5 && t <= T + 8; })) return;
+          var a = Math.max(0, T - 1), b = Math.min(dur, T + 10), lw = wins[wins.length - 1];
+          if (lw && a <= lw[1]) lw[1] = Math.max(lw[1], b); else wins.push([a, b]);
+        });
+        var tot = 0; return wins.filter(function (wn) { tot += wn[1] - wn[0]; return tot <= 600; }).slice(0, 20);
+      }
       var batch = players.length, shrinks = 0, stopSent = false, crashed = 0, everCrashed = false;
       var topSpeed = 0, slowSince = 0, backoffs = 0, lastGain = Date.now(), lastDone = -1, starvedOut = false;
       // (speeds are compared by the best 8-second average each player count reached once it had settled)
@@ -2274,12 +2375,19 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           players.forEach(function (P) { if (P.alive && P.seg) post(P, { type: "stop" }); });
         }
         var busy = players.filter(function (P) { return P.alive && P.seg; });
-        if (!busy.length && !queue.length && !adding) break;
+        if (heldSegs.length && !busy.length && !queue.length) { releaseHeld(); if (heldSegs.length) { heldSegs.forEach(function (sg) { queue.push(sg); }); heldSegs = []; } alive().forEach(assign); continue; }
+        if (!busy.length && !queue.length && !adding) {
+          if (!rechecked && !stopReq && !noRead && !badVideo) {
+            rechecked = true; var wins = await recheckWins();
+            if (wins.length) { wins.forEach(function (wn) { var sg = { i: segs.length, start: wn[0], end: wn[1], tries: 0, every: 0.5, extra: true }; segs.push(sg); queue.push(sg); }); res.rechecked = wins.length; ui.status(label, "장표가 빠졌을 수 있는 " + wins.length + "곳을 0.5초 간격으로 다시 보는 중…"); alive().forEach(assign); continue; }
+          }
+          break;
+        }
         if (stopReq && now - stopAt > 10000) break;
 
         // how far along, and how fast overall (video seconds done per second, over the last 8 seconds)
         var doneLen = preDone, left = 0, count = 0;
-        segs.forEach(function (sg) { if (sg.done) doneLen += sg.end - sg.start - (sg.end < dur ? 1 : 0); });
+        segs.forEach(function (sg) { if (sg.done && !sg.extra) doneLen += sg.end - sg.start - (sg.end < dur ? 1 : 0); });
         busy.forEach(function (P) { var p = Math.max(P.pos || 0, P.seg.start); doneLen += p - P.seg.start; left += Math.max(0, P.seg.end - p); });
         queue.forEach(function (sg) { left += sg.end - sg.start; });
         outs.forEach(function (o) { count += o.d.scenes.length; });
@@ -2354,7 +2462,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
             rearmAt = now + 90000;
           }
           // 자동: judge the last step up, then maybe take another
-          if (!rampDone && !adding && now >= rampAt) {
+          if (!rampDone && !adding && now >= rampAt && !heldSegs.length) {
             var n = working().length, healthy = busy.length > 0 && busy.every(function (P) { return now - P.progAt < 6000; });
             if (before) {
               if (peak >= before.thr * 1.12) { best = n; before = null; }
@@ -2415,7 +2523,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       outs.sort(function (x, y) { return x.start - y.start; });
       var parts = outs.map(function (o) {
         var d = o.d;
-        return { start: o.start, mask: d.mask, pctx: { ptr: d.ptr || null, tpl: d.tpl || null }, scenes: d.scenes.map(function (sc, q) { return { t: sc.t, ts: typeof sc.ts === "number" ? sc.ts : sc.t, sig: { g: sc.g, modes: new Int16Array(G.nb).fill(-1), blank: sc.blank }, blobP: two ? null : o.pics[q] }; }) };
+        return { start: o.start, mask: d.mask, pctx: { ptr: d.ptr || null, tpl: d.tpl || null }, scenes: d.scenes.map(function (sc, q) { return { t: sc.t, ts: typeof sc.ts === "number" ? sc.ts : sc.t, sig: { g: sc.g, modes: new Int16Array(G.nb).fill(-1), blank: sc.blank }, blobP: two ? null : o.pics[q],
+          steps: (sc.steps || []).map(function (st, k) { return { ts: st.ts, sig: st.g ? { g: st.g, modes: new Int16Array(G.nb).fill(-1), blank: false } : null, blobP: two || !o.spics || !o.spics[q] ? null : o.spics[q][k] || null }; }) }; }) };
       });
       var scenes = finalPass(G, parts);
       try { if (localStorage.getItem("lcDebug")) console.log("[lc] parts " + JSON.stringify(outs.map(function (o) { return [Math.round(o.start), o.d.scenes.map(function (x) { return Math.round(x.t * 10) / 10; })]; })) + " final " + JSON.stringify(scenes.map(function (x) { return Math.round(x.t); }))); } catch (e) {}
@@ -2438,15 +2547,24 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       // the photos and the files. On a computer this part may run while the next video is already being searched
       // (one such part at a time: each waits for the one before it).
       var cropBox = prefs.crop ? findCrop(scenes, G) : null;
+      var camBox = prefs.hideCam !== false && prefs.ignoreMoving !== false ? findCam(parts, G) : null, nSteps = 0;
+      // C5: steps are kept for 영상 정리 and PDF saving (a plain photo ZIP stays one photo a slide)
+      var wantSteps = prefs.mode === "digest" || saveFormat() !== "zip";
+      scenes.forEach(function (sc) { sc.steps = wantSteps ? (sc.steps || []).filter(function (st) { return st && (st.blobP || st.sig); }).slice(-3) : []; });
       async function tail() {
         if (opt.after) { try { await opt.after; } catch (e) {} }
         if (two) {
           var moveMask = new Uint8Array(G.nb); parts.forEach(function (pt) { if (pt.mask) for (var b = 0; b < G.nb; b++) if (pt.mask[b]) moveMask[b] = 1; });
-          var miss = await takePhotos(id, label, title, scenes, G, mobile, moveMask);
+          // C5: the earlier steps of a slide that built up are photographed too (at most 3 a slide, 40 in all)
+          var stepSc = [];
+          scenes.forEach(function (sc) { (sc.steps || []).forEach(function (st) { if (stepSc.length < 40 && st.sig) stepSc.push({ t: st.ts, ts: st.ts, sig: st.sig, stepOf: sc, st: st }); }); });
+          var miss = await takePhotos(id, label, title, scenes.concat(stepSc), G, mobile, moveMask);
+          // (a step that could not be photographed is just left out; it is not a missing slide)
+          stepSc.forEach(function (ss) { ss.st.blobP = ss.blobP || null; if (ss.gone) miss.n = Math.max(0, miss.n - 1); });
           if (stopReq) {
             // stopped while taking photos: what was taken is kept (saved as a ZIP), not thrown away
             var took = scenes.filter(function (sc) { return sc.blobP; });
-            if (took.length) { ui.status(label, "멈춤 · 찍은 사진 " + took.length + "장을 저장하는 중…"); await saveZip(title + "_중단", took, 300, null, function (t) { ui.status(label, t); }, { crop: cropBox }); }
+            if (took.length) { ui.status(label, "멈춤 · 찍은 사진 " + took.length + "장을 저장하는 중…"); await saveZip(title + "_중단", took, 300, null, function (t) { ui.status(label, t); }, { crop: cropBox, cam: camBox }); }
             res.status = "bad"; res.msg = "멈춤" + (took.length ? " · 찍은 " + took.length + " / " + scenes.length + "장은 저장" : ""); return "stopped";
           }
           if (miss.gaveUp) {
@@ -2463,12 +2581,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           res.note = [miss.size, miss.lower ? "화질을 " + miss.lower + "로 낮춰 찍었어요" : "",
             "찾기 " + clock(findSecs) + (findSecs > 3 && findLen > 30 ? "(평균 " + (findLen / findSecs).toFixed(1) + "배속, 플레이어 최대 " + mostPlayers + "개)" : ""), "찍기 " + clock(shotSecs) + (miss.most ? "(플레이어 최대 " + miss.most + "개)" : "")].filter(Boolean).join(" · ");
         }
-        if (!two) res.note = "찾으며 찍기 " + clock(findSecs) + (findSecs > 3 && findLen > 30 ? "(평균 " + (findLen / findSecs).toFixed(1) + "배속, 플레이어 최대 " + mostPlayers + "개)" : "");
+        scenes.forEach(function (sc) { sc.steps = (sc.steps || []).filter(function (st) { return st.blobP; }); nSteps += sc.steps.length; });
+        var extraNote = (res.autoEvery ? " · 간격 자동 " + res.autoEvery + "초" : "") + (res.rechecked ? " · 장표 다시 본 곳 " + res.rechecked + "곳" : "") + (camBox ? " · 웹캠 가림" : "") + (nSteps ? " · 단계 묶음 " + nSteps + "장" : "");
+        if (two) res.note += extraNote;
+        if (!two) res.note = "찾으며 찍기 " + clock(findSecs) + (findSecs > 3 && findLen > 30 ? "(평균 " + (findLen / findSecs).toFixed(1) + "배속, 플레이어 최대 " + mostPlayers + "개)" : "") + extraNote;
       ui.status(label, res.subsP ? "대본을 마저 받는 중… (최대 30초)" : "ZIP 만드는 중…");
         var trn = res.subsP ? await Promise.race([res.subsP, bsleep(30000).then(function () { return null; })]) : null;
         if (!(trn && trn.ok) && (prefs.subs !== false || pdfWords())) trn = (preSubs[id] && preSubs[id].ok ? preSubs[id] : await dbGet("sub:" + id)) || trn;
         if (!(trn && trn.ok) && preSubs[id] && preSubs[id].why) trn = { ok: false, why: preSubs[id].why };
-        var sv = await saveZip(title + (lost.length ? "_일부" : ""), scenes, 300, prefs.subs !== false ? { id: id, dur: dur, subs: trn } : null, function (t) { ui.status(label, t); }, { segs: trn && trn.ok ? trn.segs : null, src: trn && trn.ok ? trn.source : "", id: id, dur: dur, crop: cropBox });
+        var sv = await saveZip(title + (lost.length ? "_일부" : ""), scenes, 300, prefs.subs !== false ? { id: id, dur: dur, subs: trn } : null, function (t) { ui.status(label, t); }, { segs: trn && trn.ok ? trn.segs : null, src: trn && trn.ok ? trn.source : "", id: id, dur: dur, crop: cropBox, cam: camBox });
         res.handed = !!(sv && sv.handed); res.handWhy = sv && sv.why || ""; res.zipSaved = !sv || sv.saved !== false; res.fixHanded = !!(sv && sv.fixHanded);
       if (prefs.mode !== "digest" && sv && sv.fixWanted) res.note = [res.note, sv.fixHanded ? "교정된 자막 PDF는 정리 노트에서 받아요" : "자막 교정 안 됨(" + (sv.why || "?") + ") · 원문 자막 PDF로 저장"].filter(Boolean).join(" · ");
         // the files stay on hand for the two latest videos, so a download the browser dropped can be asked for again with a tap
@@ -2521,7 +2642,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           if (!d.blob || !d.ok) return again(scn, null);
           var differs = false;
           try { if (d.g && scn.sig && d.g.length === scn.sig.g.length) differs = analyze(scn.sig, { g: d.g, modes: new Int16Array(G.nb).fill(-1), blank: d.blank }, G, moveMask || empty).C > 0.04 * G.n; } catch (e) {}
-          if (differs) again(scn, d.blob); else { accept(scn, d.blob); if (d.w && d.h && d.w * d.h > out.px) { out.px = d.w * d.h; out.size = d.w + "×" + d.h; } }
+          var blurry = false; try { if (d.g && scn.sig && scn.sig.g && d.g.length === scn.sig.g.length && (scn.retry || 0) < 2) { var s0 = sharpOf(scn.sig.g, G.w); blurry = s0 > 20 && sharpOf(d.g, G.w) < 0.75 * s0; } } catch (e) {}
+          if (differs || blurry) again(scn, d.blob); else { accept(scn, d.blob); if (d.w && d.h && d.w * d.h > out.px) { out.px = d.w * d.h; out.size = d.w + "×" + d.h; } }
         } else if (d.type === "shots-done") { var rest = left(P.batch); P.batch = null; if (rest.length) rest.forEach(function (k) { again(scenes[k], null); }); give(P); }
       }
       function give(P) {
